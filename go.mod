@@ -527,3 +527,13 @@ require (
 	howett.net/plist v1.0.2-0.20250314012144-ee69052608d9 // indirect
 	lukechampine.com/blake3 v1.4.1 // indirect
 )
+
+replace github.com/streamer45/silero-vad-go => ./backend/go/silero-vad/sources/silero-vad-go
+
+replace github.com/go-skynet/go-llama.cpp => ./backend/go/llm/llama/sources/go-llama.cpp
+
+replace github.com/mudler/go-piper => ./backend/go/piper/sources/go-piper
+
+replace github.com/go-gl/glfw/v3.3/glfw => ./cmd/launcher/sources/glfw
+
+replace github.com/go-gl/gl => ./cmd/launcher/sources/go-gl
