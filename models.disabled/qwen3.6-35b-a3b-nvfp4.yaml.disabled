@@ -1,0 +1,16 @@
+backend: vllm
+context_size: 131072
+disabled: true
+known_usecases:
+    - chat
+name: qwen3.6-35b-a3b-nvfp4
+options:
+    - use_jinja:true
+parameters:
+    max_tokens: 8192
+    model: nvidia/Qwen3.6-35B-A3B-NVFP4
+    temperature: 0.7
+    top_p: 0.95
+    trust_remote_code: true
+template:
+    use_tokenizer_template: true

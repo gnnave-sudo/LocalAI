@@ -1,0 +1,42 @@
+aliases:
+    - ornith
+backend: vllm
+context_size: 232768
+gpu_memory_utilization: 0.93
+engine_args:
+    kv_cache_dtype: fp8
+known_usecases:
+    - chat
+    - completion
+    - rerank
+    - edit
+    - score
+    - vision
+    - image
+    - detection
+    - depth
+    - face_recognition
+    - transcript
+    - diarization
+    - sound_classification
+    - speaker_recognition
+    - tts
+    - sound_generation
+    - audio_transform
+    - tokenize
+    - realtime_audio
+    - vad
+    - video
+max_model_len: 52768
+name: ornith-1.0-35b-aeon-ultimate
+options:
+    - use_jinja:true
+parameters:
+    max_tokens: 0
+    model: AEON-7/Ornith-1.0-35B-AEON-Ultimate-Uncensored-NVFP4
+    temperature: 0.7
+    top_p: 0.95
+pinned: true
+template:
+    use_tokenizer_template: true
+trust_remote_code: true

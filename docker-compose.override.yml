@@ -1,0 +1,55 @@
+# docker compose override for LocalAI GPU runtime.
+# Place this file next to docker-compose.yaml and run:
+#   docker compose up -d
+#
+# It preserves the base compose service while adding NVIDIA GPU access,
+# host port 8080 -> container port 8080, and persistent local volumes.
+
+services:
+  api:
+    image: localai:rtx5090-cuda13-ubuntu24
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6969:8080"
+    environment:
+      - MODELS_PATH=/models
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - LOCALAI_SINGLE_ACTIVE_BACKEND=true
+      - LOCALAI_WATCHDOG_BUSY=true
+      - LOCALAI_WATCHDOG_BUSY_TIMEOUT=15m
+      - LOCALAI_WATCHDOG_IDLE=true
+      - LOCALAI_WATCHDOG_IDLE_TIMEOUT=30m
+      # vLLM/flashinfer JIT compilation needs ninja from the backend venv
+      - PATH=/backends/cuda13-vllm/venv/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      # Cap parallel JIT-compile jobs so the 35B NVFP4 kernel build does not OOM
+      - MAX_JOBS=2
+      - NVCC_THREADS=1
+      # Enable LocalAI agent knowledge base backed by the local Postgres vector engine
+      - LOCALAI_DISABLE_AGENTS=false
+      - LOCALAI_AGENT_POOL_DEFAULT_MODEL=qwythos-9b-claude-mythos-5-1m
+      - LOCALAI_AGENT_POOL_EMBEDDING_MODEL=nomic-embed-text
+      - LOCALAI_AGENT_POOL_ENABLE_SKILLS=true
+      - LOCALAI_AGENT_POOL_ENABLE_LOGS=true
+      - LOCALAI_AGENT_POOL_VECTOR_ENGINE=postgres
+      - LOCALAI_AGENT_POOL_DATABASE_URL=postgresql://localrecall:localrecall@postgres:5432/localrecall?sslmode=disable
+    volumes:
+      - ./models:/models
+      - ./data:/data
+      - ./backends:/backends
+      - ./configuration:/configuration
+      - ./images:/tmp/generated/images
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, utility]
+
+  postgres:
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '1.0'
