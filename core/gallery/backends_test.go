@@ -552,6 +552,10 @@ var _ = Describe("Gallery Backends", func() {
 			} else {
 				// Test with NVIDIA system state
 				nvidiaSystemState := &system.SystemState{GPUVendor: "nvidia", VRAM: 1000000000000}
+			// Keep the spec hermetic: on hosts with a CUDA toolkit installed,
+			// capability detection would refine "nvidia" to nvidia-cuda-12/13,
+			// which is not a key of the synthetic CapabilitiesMap below.
+			system.WithSystemCapability(system.Nvidia)(nvidiaSystemState)
 				bestBackend := metaBackend.FindBestBackendFromMeta(nvidiaSystemState, backends)
 				Expect(bestBackend).To(Equal(nvidiaBackend))
 
@@ -626,6 +630,10 @@ var _ = Describe("Gallery Backends", func() {
 				VRAM:      1000000000000,
 				Backend:   system.Backend{BackendsPath: tempDir},
 			}
+			// Keep the spec hermetic: on hosts with a CUDA toolkit installed,
+			// capability detection would refine "nvidia" to nvidia-cuda-12/13,
+			// which is not a key of the synthetic CapabilitiesMap above.
+			system.WithSystemCapability(system.Nvidia)(nvidiaSystemState)
 			err = InstallBackendFromGallery(context.TODO(), []config.Gallery{gallery}, nvidiaSystemState, ml, "meta-backend", nil, true, false)
 			Expect(err).NotTo(HaveOccurred())
 
@@ -706,6 +714,10 @@ var _ = Describe("Gallery Backends", func() {
 				VRAM:      1000000000000,
 				Backend:   system.Backend{BackendsPath: tempDir},
 			}
+			// Keep the spec hermetic: on hosts with a CUDA toolkit installed,
+			// capability detection would refine "nvidia" to nvidia-cuda-12/13,
+			// which is not a key of the synthetic CapabilitiesMap above.
+			system.WithSystemCapability(system.Nvidia)(nvidiaSystemState)
 			err = InstallBackendFromGallery(context.TODO(), []config.Gallery{gallery}, nvidiaSystemState, ml, "meta-backend", nil, true, false)
 			Expect(err).NotTo(HaveOccurred())
 
@@ -790,6 +802,10 @@ var _ = Describe("Gallery Backends", func() {
 				VRAM:      1000000000000,
 				Backend:   system.Backend{BackendsPath: tempDir},
 			}
+			// Keep the spec hermetic: on hosts with a CUDA toolkit installed,
+			// capability detection would refine "nvidia" to nvidia-cuda-12/13,
+			// which is not a key of the synthetic CapabilitiesMap above.
+			system.WithSystemCapability(system.Nvidia)(nvidiaSystemState)
 			err = InstallBackendFromGallery(context.TODO(), []config.Gallery{gallery}, nvidiaSystemState, ml, "meta-backend", nil, true, false)
 			Expect(err).NotTo(HaveOccurred())
 

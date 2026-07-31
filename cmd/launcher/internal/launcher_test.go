@@ -51,11 +51,20 @@ var _ = Describe("Launcher", func() {
 		})
 
 		It("should set default ShowWelcome to true", func() {
+			// Run against a scratch HOME so a pre-existing user configuration
+			// (~/.localai/launcher.json) cannot leak saved values into the
+			// default-configuration assertions below.
+			originalHome := os.Getenv("HOME")
+			Expect(os.Setenv("HOME", tempDir)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(os.Setenv("HOME", originalHome)).To(Succeed())
+			})
+
 			err := launcherInstance.Initialize()
 			Expect(err).ToNot(HaveOccurred())
 
 			config := launcherInstance.GetConfig()
-			Expect(config.ShowWelcome).To(BeTrue())
+			Expect(config.ShowWelcome).To(HaveValue(BeTrue()))
 			Expect(config.Address).To(Equal("127.0.0.1:8080"))
 			Expect(config.LogLevel).To(Equal("info"))
 		})

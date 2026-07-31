@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 
 	"github.com/mudler/xlog"
 	. "github.com/onsi/ginkgo/v2"
@@ -39,6 +40,21 @@ var _ = Describe("Integration tests for the stores backend(s) and internal APIs"
 
 		BeforeEach(func() {
 			var err error
+
+			// This suite drives the real local-store gRPC backend and can only
+			// run when the backend is installed (make test-stores builds and
+			// installs it under ./backends via `make backends/local-store`).
+			// Skip when no installed backend is available.
+			backendsPath := os.Getenv("BACKENDS_PATH")
+			if backendsPath == "" {
+				backendsPath = os.Getenv("LOCALAI_BACKENDS_PATH")
+			}
+			if backendsPath == "" {
+				backendsPath = filepath.Join("..", "..", "backends")
+			}
+			if _, statErr := os.Stat(filepath.Join(backendsPath, model.LocalStoreBackend, "run.sh")); statErr != nil {
+				Skip("local-store backend not installed under " + backendsPath + " (run via 'make test-stores')")
+			}
 
 			tmpdir, err = os.MkdirTemp("", "")
 			Expect(err).ToNot(HaveOccurred())

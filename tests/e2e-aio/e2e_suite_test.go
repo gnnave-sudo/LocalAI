@@ -37,6 +37,10 @@ func TestLocalAI(t *testing.T) {
 
 var _ = BeforeSuite(func() {
 
+	if apiEndpoint == "" && containerImage == "" {
+		Skip("LOCALAI_IMAGE and LOCALAI_API_ENDPOINT are not set: skipping the AIO Docker e2e suite (run via the e2e-aio CI job, which builds and provides the image)")
+	}
+
 	if apiEndpoint == "" {
 		startDockerImage()
 		apiPort, err := container.MappedPort(context.Background(), defaultApiPort)

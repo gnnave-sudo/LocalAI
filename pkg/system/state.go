@@ -40,6 +40,16 @@ func WithBackendPath(path string) SystemStateOptions {
 	}
 }
 
+// WithSystemCapability forces the reported system capability, bypassing host
+// probing (GPU detection, /usr/local/cuda-* toolkit directories, run files).
+// It exists primarily for tests that build synthetic SystemStates and must
+// stay hermetic regardless of the host they run on.
+func WithSystemCapability(capability string) SystemStateOptions {
+	return func(s *SystemState) {
+		s.systemCapabilities = capability
+	}
+}
+
 func WithBackendSystemPath(path string) SystemStateOptions {
 	return func(s *SystemState) {
 		s.Backend.BackendsSystemPath = path

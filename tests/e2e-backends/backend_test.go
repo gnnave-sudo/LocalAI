@@ -201,8 +201,9 @@ var _ = Describe("Backend container", Ordered, func() {
 		// where building a full Docker image around an 80+ GB model is impractical.
 		// Points at a `run.sh` produced by `make -C backend/cpp/<name> package`.
 		binary := os.Getenv("BACKEND_BINARY")
-		Expect(image != "" || binary != "").To(BeTrue(),
-			"either BACKEND_IMAGE or BACKEND_BINARY env var must be set")
+		if image == "" && binary == "" {
+			Skip("BACKEND_IMAGE/BACKEND_BINARY are not set: this is a per-backend CI-matrix suite (make test-extra-backend BACKEND_IMAGE=...)")
+		}
 		Expect(image != "" && binary != "").To(BeFalse(),
 			"BACKEND_IMAGE and BACKEND_BINARY are mutually exclusive")
 		if binary != "" {
