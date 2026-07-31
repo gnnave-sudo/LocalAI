@@ -236,31 +236,53 @@ func loadSherpaLibs() error {
 	return loadLibsErr
 }
 
-func loadSherpaLibsOnce() error {
-	shimLib := os.Getenv("SHERPA_SHIM_LIBRARY")
-	if shimLib == "" {
-		if runtime.GOOS == "darwin" {
-			shimLib = "libsherpa-shim.dylib"
-		} else {
-			shimLib = "libsherpa-shim.so"
+// sherpaLibCandidates returns the dlopen candidates for a sherpa library,
+// most specific first: the explicit env override, the backend-assets/lib
+// directory produced by the Makefile (relative to the executable and to the
+// working directory, which is the package dir under `go test`), and finally
+// the bare soname for system-wide installs / LD_LIBRARY_PATH.
+func sherpaLibCandidates(envName, base string) []string {
+	var names []string
+	if env := os.Getenv(envName); env != "" {
+		names = append(names, env)
+	}
+	libDir := filepath.Join("backend-assets", "lib")
+	if exe, err := os.Executable(); err == nil {
+		names = append(names, filepath.Join(filepath.Dir(exe), libDir, base))
+	}
+	names = append(names, filepath.Join(libDir, base), base)
+	return names
+}
+
+func dlopenFirst(names []string) (uintptr, string, error) {
+	var firstErr error
+	for _, name := range names {
+		h, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		if err == nil {
+			return h, name, nil
+		}
+		if firstErr == nil {
+			firstErr = err
 		}
 	}
-	capiLib := os.Getenv("SHERPA_ONNX_LIBRARY")
-	if capiLib == "" {
-		if runtime.GOOS == "darwin" {
-			capiLib = "libsherpa-onnx-c-api.dylib"
-		} else {
-			capiLib = "libsherpa-onnx-c-api.so"
-		}
+	return 0, "", firstErr
+}
+
+func loadSherpaLibsOnce() error {
+	shimBase := "libsherpa-shim.so"
+	capiBase := "libsherpa-onnx-c-api.so"
+	if runtime.GOOS == "darwin" {
+		shimBase = "libsherpa-shim.dylib"
+		capiBase = "libsherpa-onnx-c-api.dylib"
 	}
 
-	shim, err := purego.Dlopen(shimLib, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	shim, _, err := dlopenFirst(sherpaLibCandidates("SHERPA_SHIM_LIBRARY", shimBase))
 	if err != nil {
-		return fmt.Errorf("dlopen %s: %w", shimLib, err)
+		return fmt.Errorf("dlopen %s: %w", shimBase, err)
 	}
-	capi, err := purego.Dlopen(capiLib, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	capi, _, err := dlopenFirst(sherpaLibCandidates("SHERPA_ONNX_LIBRARY", capiBase))
 	if err != nil {
-		return fmt.Errorf("dlopen %s: %w", capiLib, err)
+		return fmt.Errorf("dlopen %s: %w", capiBase, err)
 	}
 
 	// --- shim registrations ---
