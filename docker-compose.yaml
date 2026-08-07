@@ -36,8 +36,12 @@ services:
       - /home/gnnave/.ollama/import/qwopus3.6-27b-v2-mtp-q4/Qwopus3.6-27B-v2-MTP-Q4_K_M.gguf:/models/local/qwopus3.6-27b-v2-mtp-q4.gguf:ro
       - /home/gnnave/.ollama/import/qwopus3.6-27b-v2-mtp-q4/mmproj-F32.gguf:/models/local/qwopus3.6-27b-v2-mtp-q4-mmproj.gguf:ro
       - /home/gnnave/data/ai-models/Qwythos-9B-Claude-Mythos-5-1M-uncensored-heretic-BF16.gguf:/models/local/qwythos-9b-claude-mythos-5-1m-uncensored-heretic-bf16.gguf:ro
-      # Hugging Face cache for vllm/HF backends
-      - /home/gnnave/.cache/huggingface:/root/.cache/huggingface
+      # Hugging Face cache for vllm/HF backends. Mounted read-only so the
+      # root container cannot write root-owned files into the host cache;
+      # temporarily drop `:ro` when downloading new models via HF backends.
+      # NOTE: the /home/gnnave paths in this file are host-specific — adjust
+      # them if this compose file is used on another machine.
+      - /home/gnnave/.cache/huggingface:/root/.cache/huggingface:ro
       - images:/tmp/generated/images/
       - data:/data
       - backends:/backends

@@ -19,6 +19,7 @@ import (
 	"github.com/mudler/LocalAI/pkg/grpc/base"
 	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
 	"github.com/mudler/LocalAI/pkg/utils"
+	"github.com/mudler/xlog"
 )
 
 type SherpaBackend struct {
@@ -255,17 +256,20 @@ func sherpaLibCandidates(envName, base string) []string {
 }
 
 func dlopenFirst(names []string) (uintptr, string, error) {
-	var firstErr error
-	for _, name := range names {
+	var errs []string
+	for i, name := range names {
 		h, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err == nil {
+			if i > 0 {
+				// An earlier candidate (typically the SHERPA_*_LIBRARY env
+				// override) failed to load; make the silent fallback visible.
+				xlog.Warn("dlopen: fell back to a later candidate", "loaded", name, "skipped", names[:i])
+			}
 			return h, name, nil
 		}
-		if firstErr == nil {
-			firstErr = err
-		}
+		errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 	}
-	return 0, "", firstErr
+	return 0, "", fmt.Errorf("tried candidates %v: %s", names, strings.Join(errs, "; "))
 }
 
 func loadSherpaLibsOnce() error {

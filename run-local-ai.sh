@@ -9,6 +9,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Configuration
 IMAGE="${LOCALAI_IMAGE:-localai/localai:latest-gpu-nvidia-cuda-12}"
 NAME="${LOCALAI_NAME:-local-ai}"
+# Bind to loopback only: the LocalAI API is unauthenticated, publishing on
+# 0.0.0.0 would expose it on all interfaces. Override with LOCALAI_BIND if a
+# wider bind is ever truly needed.
+BIND_ADDR="${LOCALAI_BIND:-127.0.0.1}"
+# Default host port 8081 (not 6969): the docker-compose stack already owns
+# 127.0.0.1:6969, and this script runs a second, standalone GPU instance.
 HOST_PORT="${LOCALAI_PORT:-8081}"
 CONTAINER_PORT="${LOCALAI_CONTAINER_PORT:-8080}"
 MODELS_DIR="${LOCALAI_MODELS_DIR:-${SCRIPT_DIR}/models}"
@@ -38,7 +44,7 @@ fi
 echo "Using container runtime: ${RUNTIME}"
 echo "Image: ${IMAGE}"
 echo "Container name: ${NAME}"
-echo "Port: ${HOST_PORT}:${CONTAINER_PORT}"
+echo "Port: ${BIND_ADDR}:${HOST_PORT}:${CONTAINER_PORT}"
 echo "Models dir: ${MODELS_DIR}"
 
 # Create host directories
@@ -61,7 +67,7 @@ fi
 # Run
 exec "${RUNTIME}" run -ti \
     --name "${NAME}" \
-    -p "${HOST_PORT}:${CONTAINER_PORT}" \
+    -p "${BIND_ADDR}:${HOST_PORT}:${CONTAINER_PORT}" \
     "${GPU_ARGS[@]}" \
     -e "MODELS_PATH=/models" \
     -e "NVIDIA_DRIVER_CAPABILITIES=compute,utility" \
