@@ -30,7 +30,6 @@ Usage:
 
 import importlib
 import re
-import sys
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 

@@ -184,7 +184,6 @@ class ThreadSafeLRUPromptCache:
             Tuple of (prompt_cache, remaining_tokens)
         """
         with self._lock:
-            tokens_tuple = tuple(tokens)
             result = self._search(model, tokens)
 
             # Exact match - extract and return

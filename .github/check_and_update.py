@@ -47,7 +47,7 @@ file_path = None
 if download_type == 'huggingface':
     # Check if the repo is flagged as dangerous by HF
     hazard = manual_safety_check_hf(repo_id_or_url)
-    if hazard != None:
+    if hazard is not None:
         print(f'Error: HuggingFace has detected security problems for {repo_id_or_url}: {str(hazard)}', filename=file_name)
         sys.exit(5)
     # Use HF API to pull sha

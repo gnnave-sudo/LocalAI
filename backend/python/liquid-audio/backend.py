@@ -304,7 +304,6 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 return backend_pb2.Result(success=False, message="Model not loaded")
 
             import torch
-            import torchaudio
             from liquid_audio import ChatState
 
             voice = request.voice.lower() if request.voice else self.voice
@@ -519,7 +518,6 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             if self.model is None or self.processor is None:
                 return backend_pb2.TranscriptResult(segments=[], text="")
 
-            import torchaudio
             from liquid_audio import ChatState
 
             audio_path = request.dst

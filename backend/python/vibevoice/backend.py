@@ -10,7 +10,6 @@ import sys
 import os
 import copy
 import traceback
-from pathlib import Path
 import backend_pb2
 import backend_pb2_grpc
 import torch
@@ -287,14 +286,14 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                         raise e
 
                 self.model.eval()
-                print(f"ASR model loaded successfully", file=sys.stderr)
+                print("ASR model loaded successfully", file=sys.stderr)
             else:
                 # Load TTS model and processor (existing logic)
                 # Load voice presets if directory exists
                 if self.voices_dir and os.path.exists(self.voices_dir):
                     self._load_voice_presets()
                 else:
-                    print(f"Warning: Voices directory not found. Voice presets will not be available.", file=sys.stderr)
+                    print("Warning: Voices directory not found. Voice presets will not be available.", file=sys.stderr)
 
                 print(f"Loading TTS processor & model from {model_path}", file=sys.stderr)
                 self.processor = VibeVoiceStreamingProcessor.from_pretrained(model_path)
@@ -477,13 +476,10 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             # Get voice selection
             # Priority: request.voice > AudioPath > default
             voice_path = None
-            voice_key = None
-            
+
             if request.voice:
                 # Try to get voice by name
                 voice_path = self._get_voice_path(request.voice)
-                if voice_path:
-                    voice_key = request.voice
             elif self.audio_path:
                 # Use AudioPath from LoadModel as voice file
                 if os.path.isabs(self.audio_path):
@@ -497,7 +493,6 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                     voice_path = self.audio_path
             elif self.default_voice_key:
                 voice_path = self._get_voice_path(self.default_voice_key)
-                voice_key = self.default_voice_key
 
             if not voice_path or not os.path.exists(voice_path):
                 return backend_pb2.Result(

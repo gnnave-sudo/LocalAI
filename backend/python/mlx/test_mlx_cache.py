@@ -14,7 +14,6 @@ Tests all cache operation modes:
 import unittest
 import concurrent.futures
 import threading
-import copy
 from mlx_cache import ThreadSafeLRUPromptCache
 
 
@@ -399,7 +398,6 @@ class TestCacheThreadSafety(unittest.TestCase):
 
                     if result is not None:
                         # Verify data integrity
-                        expected_prefix = f"original_{token_id}"
                         if not str(result[0]).startswith("original_"):
                             with lock:
                                 errors.append(f"Corrupted data: {result}")

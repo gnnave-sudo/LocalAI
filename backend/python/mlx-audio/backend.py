@@ -5,11 +5,6 @@ import argparse
 import signal
 import sys
 import os
-import shutil
-import glob
-from typing import List
-import time
-import tempfile
 
 import backend_pb2
 import backend_pb2_grpc
@@ -334,7 +329,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                     speed_value = float(speed)
                     if speed_value not in [0.0, 0.5, 1.0, 1.5, 2.0]:
                         speed_value = 1.0  # Default to moderate
-                except:
+                except Exception:
                     speed_value = 1.0  # Default to moderate
         else:
             # Other models use float speed values

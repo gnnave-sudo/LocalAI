@@ -7,7 +7,6 @@ import time
 import os
 import sys
 import tempfile
-import threading
 import backend_pb2
 import backend_pb2_grpc
 

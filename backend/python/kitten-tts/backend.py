@@ -11,7 +11,6 @@ import os
 import backend_pb2
 import backend_pb2_grpc
 
-import torch
 from kittentts import KittenTTS
 import soundfile as sf
 

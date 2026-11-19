@@ -108,7 +108,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         try:
             image_data = base64.b64decode(image_path)
             return Image.open(io.BytesIO(image_data))
-        except:
+        except Exception:
             return None
 
     def _load_video(self, video_path):
@@ -125,7 +125,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             video = VideoAsset(name=p).np_ndarrays
             os.remove(p)
             return video
-        except:
+        except Exception:
             return None
 
     def _load_audio(self, audio_path):
@@ -145,7 +145,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             audio_signal, sr = librosa.load(p, sr=16000)
             os.remove(p)
             return (audio_signal.astype(np.float32), sr)
-        except:
+        except Exception:
             return None
 
     def Health(self, request, context):

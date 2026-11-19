@@ -27,11 +27,8 @@ import os
 import json
 import gc
 import uuid
-import base64
-import io
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
-from PIL import Image
 
 import backend_pb2
 import backend_pb2_grpc

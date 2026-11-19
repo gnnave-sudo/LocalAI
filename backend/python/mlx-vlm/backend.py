@@ -8,7 +8,6 @@ import signal
 import sys
 import os
 import tempfile
-import types
 from typing import List
 
 import backend_pb2

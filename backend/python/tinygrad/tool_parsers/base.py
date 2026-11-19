@@ -1,7 +1,7 @@
 """Common types + parser registry for tool-call extraction."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 

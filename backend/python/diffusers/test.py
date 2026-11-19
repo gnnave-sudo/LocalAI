@@ -4,7 +4,7 @@ A test script to test the gRPC service and dynamic loader
 import unittest
 import subprocess
 import time
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock
 
 # Import dynamic loader for testing (these don't need gRPC)
 import diffusers_dynamic_loader as loader
@@ -326,7 +326,8 @@ class TestGenerateImageOptionsKwargsMerge(unittest.TestCase):
     def test_options_merged_into_pipeline_kwargs(self):
         from backend import BackendServicer
         from PIL import Image
-        import tempfile, os
+        import tempfile
+        import os
 
         svc = BackendServicer.__new__(BackendServicer)
         # Minimal attributes the method reads

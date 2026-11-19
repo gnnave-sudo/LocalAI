@@ -20,7 +20,6 @@ import json
 import os
 import signal
 import sys
-import tempfile
 import types
 from typing import List
 
@@ -95,9 +94,8 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
 
     async def LoadModel(self, request, context):
         try:
-            import mlx.core as mx
             from mlx_lm import load
-            from mlx_lm.models.cache import make_prompt_cache, can_trim_prompt_cache, trim_prompt_cache
+            from mlx_lm.models.cache import can_trim_prompt_cache, trim_prompt_cache
 
             print(f"[Rank 0] Loading model: {request.Model}", file=sys.stderr)
 
@@ -190,7 +188,6 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         cache_key = None
 
         try:
-            import mlx.core as mx
             from mlx_lm import stream_generate
             from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
@@ -280,7 +277,6 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         cache_key = None
 
         try:
-            import mlx.core as mx
             from mlx_lm import stream_generate
             from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
@@ -609,7 +605,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         try:
             newline_tokens = self.tokenizer.encode("\n")
             xtc_special_tokens.extend(newline_tokens)
-        except:
+        except Exception:
             pass
         sampler_params['xtc_special_tokens'] = xtc_special_tokens
 
@@ -622,7 +618,6 @@ def run_worker(group):
     from mlx_lm.sample_utils import make_sampler
     from coordinator import DistributedCoordinator, CMD_LOAD_MODEL, CMD_GENERATE, CMD_SHUTDOWN
     from sharding import pipeline_auto_parallel
-    import mlx.core as mx
 
     coordinator = DistributedCoordinator(group)
     model = None

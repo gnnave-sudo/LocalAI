@@ -6,12 +6,6 @@ import backend_pb2_grpc
 
 import grpc
 
-import unittest
-import subprocess
-import time
-import grpc
-import backend_pb2_grpc
-import backend_pb2
 
 class TestBackendServicer(unittest.TestCase):
     """
@@ -126,7 +120,8 @@ class TestBackendServicer(unittest.TestCase):
         """
         Tests _messages_to_dicts conversion of proto Messages to dicts.
         """
-        import sys, os
+        import sys
+        import os
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from backend import BackendServicer
         servicer = BackendServicer()
@@ -153,7 +148,8 @@ class TestBackendServicer(unittest.TestCase):
         """
         Tests _parse_options correctly parses key:value strings.
         """
-        import sys, os
+        import sys
+        import os
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from backend import BackendServicer
         servicer = BackendServicer()
@@ -172,7 +168,9 @@ class TestBackendServicer(unittest.TestCase):
         """
         Tests _apply_engine_args overlays user-supplied JSON onto AsyncEngineArgs.
         """
-        import sys, os, json as _json
+        import sys
+        import os
+        import json as _json
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from backend import BackendServicer
         from vllm.engine.arg_utils import AsyncEngineArgs
@@ -193,7 +191,9 @@ class TestBackendServicer(unittest.TestCase):
         """
         Tests _apply_engine_args rejects unknown keys with a helpful suggestion.
         """
-        import sys, os, json as _json
+        import sys
+        import os
+        import json as _json
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from backend import BackendServicer
         from vllm.engine.arg_utils import AsyncEngineArgs
@@ -210,7 +210,8 @@ class TestBackendServicer(unittest.TestCase):
         """
         Tests that empty engine_args returns the base unchanged.
         """
-        import sys, os
+        import sys
+        import os
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from backend import BackendServicer
         from vllm.engine.arg_utils import AsyncEngineArgs
@@ -322,7 +323,8 @@ class TestStreamingToolParser(unittest.TestCase):
         return asyncio.run(run())
 
     def _new_servicer(self):
-        import sys, os
+        import sys
+        import os
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from backend import BackendServicer
         s = BackendServicer()

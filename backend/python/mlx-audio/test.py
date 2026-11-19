@@ -6,12 +6,6 @@ import backend_pb2_grpc
 
 import grpc
 
-import unittest
-import subprocess
-import time
-import grpc
-import backend_pb2_grpc
-import backend_pb2
 
 class TestBackendServicer(unittest.TestCase):
     """

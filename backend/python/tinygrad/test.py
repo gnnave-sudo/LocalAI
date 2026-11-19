@@ -91,19 +91,19 @@ class TestAppsLLMAdapter(unittest.TestCase):
         ]
         if include_lm_head:
             keys.append("lm_head.weight")
-        for l in range(n_layers):
+        for layer in range(n_layers):
             keys += [
-                f"model.layers.{l}.input_layernorm.weight",
-                f"model.layers.{l}.post_attention_layernorm.weight",
-                f"model.layers.{l}.self_attn.q_proj.weight",
-                f"model.layers.{l}.self_attn.k_proj.weight",
-                f"model.layers.{l}.self_attn.v_proj.weight",
-                f"model.layers.{l}.self_attn.o_proj.weight",
-                f"model.layers.{l}.self_attn.q_norm.weight",
-                f"model.layers.{l}.self_attn.k_norm.weight",
-                f"model.layers.{l}.mlp.gate_proj.weight",
-                f"model.layers.{l}.mlp.up_proj.weight",
-                f"model.layers.{l}.mlp.down_proj.weight",
+                f"model.layers.{layer}.input_layernorm.weight",
+                f"model.layers.{layer}.post_attention_layernorm.weight",
+                f"model.layers.{layer}.self_attn.q_proj.weight",
+                f"model.layers.{layer}.self_attn.k_proj.weight",
+                f"model.layers.{layer}.self_attn.v_proj.weight",
+                f"model.layers.{layer}.self_attn.o_proj.weight",
+                f"model.layers.{layer}.self_attn.q_norm.weight",
+                f"model.layers.{layer}.self_attn.k_norm.weight",
+                f"model.layers.{layer}.mlp.gate_proj.weight",
+                f"model.layers.{layer}.mlp.up_proj.weight",
+                f"model.layers.{layer}.mlp.down_proj.weight",
             ]
         # sentinel objects so we can verify identity-based aliasing
         return {k: object() for k in keys}

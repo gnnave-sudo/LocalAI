@@ -49,7 +49,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'common'))
 from grpc_auth import get_auth_interceptors  # noqa: E402
 
 from tool_parsers import resolve_parser  # noqa: E402
-from tool_parsers.base import ToolCall  # noqa: E402
 
 MAX_WORKERS = int(os.environ.get('PYTHON_GRPC_MAX_WORKERS', '1'))
 

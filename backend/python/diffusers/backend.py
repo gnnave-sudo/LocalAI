@@ -17,6 +17,19 @@ import os
 
 from PIL import Image
 import torch
+from diffusers.schedulers import (
+    DDIMScheduler,
+    DPMSolverMultistepScheduler,
+    DPMSolverSinglestepScheduler,
+    EulerAncestralDiscreteScheduler,
+    EulerDiscreteScheduler,
+    HeunDiscreteScheduler,
+    KDPM2AncestralDiscreteScheduler,
+    KDPM2DiscreteScheduler,
+    LMSDiscreteScheduler,
+    PNDMScheduler,
+    UniPCMultistepScheduler,
+)
 
 import backend_pb2
 import backend_pb2_grpc
@@ -30,14 +43,12 @@ from model_utils import resolve_model_reference
 
 # Import dynamic loader for pipeline discovery
 from diffusers_dynamic_loader import (
-    get_pipeline_registry,
-    resolve_pipeline_class,
     get_available_pipelines,
     load_diffusers_pipeline,
 )
 
 # Import specific items still needed for special cases and safety checker
-from diffusers import DiffusionPipeline, ControlNetModel
+from diffusers import ControlNetModel
 from diffusers import FluxPipeline, FluxTransformer2DModel, AutoencoderKLWan
 from diffusers.pipelines.stable_diffusion import safety_checker
 from diffusers.utils import load_image, export_to_video
@@ -107,20 +118,6 @@ def sc(self, clip_input, images): return images, [False for i in images]
 
 # edit the StableDiffusionSafetyChecker class so that, when called, it just returns the images and an array of True values
 safety_checker.StableDiffusionSafetyChecker.forward = sc
-
-from diffusers.schedulers import (
-    DDIMScheduler,
-    DPMSolverMultistepScheduler,
-    DPMSolverSinglestepScheduler,
-    EulerAncestralDiscreteScheduler,
-    EulerDiscreteScheduler,
-    HeunDiscreteScheduler,
-    KDPM2AncestralDiscreteScheduler,
-    KDPM2DiscreteScheduler,
-    LMSDiscreteScheduler,
-    PNDMScheduler,
-    UniPCMultistepScheduler,
-)
 
 def is_float(s):
     """Check if a string can be converted to float."""
@@ -559,13 +556,6 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             if request.CFGScale != 0:
                 self.cfg_scale = request.CFGScale
 
-            clipmodel = "Lykon/dreamshaper-8"
-            if request.CLIPModel != "":
-                clipmodel = request.CLIPModel
-            clipsubfolder = "text_encoder"
-            if request.CLIPSubfolder != "":
-                clipsubfolder = request.CLIPSubfolder
-
             from_single_file = os.path.isfile(model_ref) or (
                 not local_only
                 and (request.Model.startswith("http") or request.Model.startswith("/"))
@@ -915,7 +905,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         try:
             prompt = request.prompt
             if not prompt:
-                print(f"GenerateVideo: No prompt provided for video generation.", file=sys.stderr)
+                print("GenerateVideo: No prompt provided for video generation.", file=sys.stderr)
                 return backend_pb2.Result(success=False, message="No prompt provided for video generation")
 
             # Debug: Print raw request values
@@ -973,7 +963,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                     if self.PipelineType == "LTX2ImageToVideoPipeline":
                         image = load_image(request.start_image)
                         kwargs["image"] = image
-                        print(f"LTX-2: Using image-to-video mode with image", file=sys.stderr)
+                        print("LTX-2: Using image-to-video mode with image", file=sys.stderr)
                     else:
                         # If pipeline type is LTX2Pipeline but we have an image, we can't do image-to-video
                         return backend_pb2.Result(success=False, message="LTX2Pipeline does not support image-to-video. Use LTX2ImageToVideoPipeline for image-to-video generation.")
@@ -981,7 +971,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                     # Text-to-video: no image parameter needed
                     # Ensure no image-related kwargs are present
                     kwargs.pop("image", None)
-                    print(f"LTX-2: Using text-to-video mode (no image)", file=sys.stderr)
+                    print("LTX-2: Using text-to-video mode (no image)", file=sys.stderr)
                 
                 # LTX-2 uses 'frame_rate' instead of 'fps'
                 frame_rate = float(fps)
@@ -1024,7 +1014,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                         file_size = os.path.getsize(request.dst)
                         print(f"LTX-2: Video file created successfully, size: {file_size} bytes", file=sys.stderr)
                         if file_size == 0:
-                            return backend_pb2.Result(success=False, message=f"Video file was created but is empty (0 bytes). Check LTX-2 encode_video function.")
+                            return backend_pb2.Result(success=False, message="Video file was created but is empty (0 bytes). Check LTX-2 encode_video function.")
                     else:
                         return backend_pb2.Result(success=False, message=f"Video file was not created at {request.dst}")
                 except Exception as e:
@@ -1085,7 +1075,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 file_size = os.path.getsize(request.dst)
                 print(f"GenerateVideo: Video file created, size: {file_size} bytes", file=sys.stderr)
                 if file_size == 0:
-                    return backend_pb2.Result(success=False, message=f"Video file was created but is empty (0 bytes)")
+                    return backend_pb2.Result(success=False, message="Video file was created but is empty (0 bytes)")
             else:
                 return backend_pb2.Result(success=False, message=f"Video file was not created at {request.dst}")
             

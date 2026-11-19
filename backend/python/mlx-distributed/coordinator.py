@@ -4,8 +4,6 @@ Distributed coordination using MLX distributed primitives.
 Rank 0 broadcasts commands and tokens to all ranks via all_sum/all_gather.
 Worker ranks wait in a loop for commands from rank 0.
 """
-import json
-import struct
 
 import mlx.core as mx
 

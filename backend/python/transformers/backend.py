@@ -11,7 +11,6 @@ import os
 from threading import Thread
 import asyncio
 
-import time
 import backend_pb2
 import backend_pb2_grpc
 
@@ -23,13 +22,13 @@ from model_utils import resolve_model_reference
 
 import torch
 import torch.cuda
-
-
-XPU=os.environ.get("XPU", "0") == "1"
 import transformers as transformers_module
 from transformers import AutoTokenizer, AutoModel, AutoProcessor, set_seed, TextIteratorStreamer, StoppingCriteriaList, StopStringCriteria, pipeline
 from scipy.io import wavfile
 from sentence_transformers import SentenceTransformer
+
+
+XPU=os.environ.get("XPU", "0") == "1"
 
 # Backward-compat aliases for model types
 TYPE_ALIASES = {"Mamba": "MambaForCausalLM"}
@@ -65,7 +64,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         model_name, local_only = resolve_model_reference(request)
 
         compute = torch.float16
-        if request.F16Memory == True:
+        if request.F16Memory:
             compute=torch.bfloat16
 
         self.CUDA = torch.cuda.is_available()
@@ -265,7 +264,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 )
                 self.XPU = False
 
-                if XPU and self.OV == False:
+                if XPU and not self.OV:
                     self.XPU = True
                     try:
                         print("Optimizing model", model_name, "to XPU.", file=sys.stderr)
@@ -389,9 +388,6 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             sample=True
         else:
             sample=False
-            request.TopP == None
-            request.TopK == None
-            request.Temperature == None
 
         prompt = request.Prompt
         if not request.Prompt and request.UseTokenizerTemplate and request.Messages:
@@ -406,7 +402,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
 
         if self.CUDA:
             inputs = inputs.to("cuda")
-        if XPU and self.OV == False:
+        if XPU and not self.OV:
             inputs = inputs.to("xpu")
             streaming = False
 
@@ -445,7 +441,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             finally:
                 thread.join()
         else:
-            if XPU and self.OV == False:
+            if XPU and not self.OV:
                 outputs = self.model.generate(inputs["input_ids"],
                                     max_new_tokens=max_tokens,
                                     temperature=request.Temperature,
@@ -522,8 +518,6 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                     return_tensors="pt",
                 )
 
-            if request.HasField('duration'):
-                tokens = int(request.duration * 51.2) # 256 tokens = 5 seconds, therefore 51.2 tokens is one second
             guidance = self.options.get("guidance_scale", 3.0)
             if request.HasField('temperature'):
                 guidance = request.temperature

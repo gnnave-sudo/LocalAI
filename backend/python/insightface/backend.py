@@ -12,7 +12,6 @@ import signal
 import sys
 import time
 from concurrent import futures
-from io import BytesIO
 
 import backend_pb2
 import backend_pb2_grpc
