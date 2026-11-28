@@ -3,6 +3,7 @@ package e2ebackends_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -10,10 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	laudio "github.com/mudler/LocalAI/pkg/audio"
 	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
+	"github.com/mudler/LocalAI/pkg/sound"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/phayes/freeport"
@@ -62,6 +66,15 @@ import (
 //	                         model output into ChatDelta.tool_calls.
 //	                         "image" exercises the GenerateImage RPC and asserts a
 //	                         non-empty file is written to the requested dst path.
+//	                         "context_overflow" streams a prompt longer than the
+//	                         context and asserts the backend fails the stream with
+//	                         an error status WITHOUT first sending the error text as
+//	                         a content chunk (which clients would read as model output).
+//	                         "long_prefill" sends a prompt long enough to span more
+//	                         than one prefill batch and asserts the answer still
+//	                         reflects the prompt. Catches GPU backends whose kernels
+//	                         were built for the wrong architecture, which corrupt
+//	                         batched prefill while short prompts stay correct.
 //	BACKEND_TEST_IMAGE_PROMPT Override the positive prompt for the image spec
 //	                         (default: "a photograph of an astronaut riding a horse").
 //	BACKEND_TEST_IMAGE_STEPS Override the diffusion step count for the image spec
@@ -71,6 +84,9 @@ import (
 //	BACKEND_TEST_THREADS     Override Threads passed to LoadModel (default 4).
 //	BACKEND_TEST_OPTIONS     Comma-separated Options[] entries passed to LoadModel,
 //	                         e.g. "tool_parser:hermes,reasoning_parser:qwen3".
+//	BACKEND_TEST_EMBEDDING_LAYOUT Expected EmbeddingResult layout: "final" or
+//	                         "per_token". When set, the embeddings spec also
+//	                         validates tokens/dim against the returned payload.
 //	BACKEND_TEST_CACHE_TYPE_K Sets ModelOptions.CacheTypeKey (llama.cpp -ctk),
 //	                         e.g. "q8_0" — exercises KV-cache quantization code paths.
 //	BACKEND_TEST_CACHE_TYPE_V Sets ModelOptions.CacheTypeValue (llama.cpp -ctv).
@@ -81,6 +97,37 @@ import (
 //	BACKEND_TEST_TTS_TEXT    Override the text synthesized by the tts/ttsstream
 //	                         specs (default: "The quick brown fox jumps over the
 //	                         lazy dog.").
+//	BACKEND_TEST_TTS_MIN_SECONDS, BACKEND_TEST_TTS_MAX_SECONDS,
+//	BACKEND_TEST_TTS_MIN_RMS
+//	                         When any is set, the tts spec also decodes the WAV
+//	                         it wrote and asserts the duration is inside the
+//	                         range and the s16 RMS is at least the floor. This
+//	                         separates real speech from a silent or runaway
+//	                         (missing EOS) output.
+//	BACKEND_TEST_TRANSCRIPT_CONTAINS
+//	                         Comma-separated words; the transcription spec asserts
+//	                         the text contains at least one (case-insensitive),
+//	                         e.g. "country" for the jfk.wav sample.
+//	                         "grammar" constrains Predict with a tool-call grammar
+//	                         built from a JSON schema, sent in GBNF and in the
+//	                         llguidance form, and checks the call. With
+//	                         BACKEND_TEST_GRAMMAR_ENGINE (gbnf or llguidance) it
+//	                         also checks which of the two forms the backend used.
+//	                         "grammar_stress" does the same with a large tool set
+//	                         (BACKEND_TEST_GRAMMAR_STRESS_TOOLS tools, default 48)
+//	                         and reports the time per token.
+//	                         "paged_overcommit", "paged_parity", "paged_budget",
+//	                         "paged_cache" and "paged_attach" exercise the llama.cpp paged serving mode
+//	                         and need BACKEND_TEST_OPTIONS with paged_kv and parallel
+//	                         (see the test-extra-backend-llama-cpp-paged target):
+//	                         more requests than the KV pool holds all complete,
+//	                         greedy output does not change when requests share
+//	                         the pool or are preempted, decoding streams keep
+//	                         advancing while a long prompt is read, and the prompt
+//	                         cache still serves a repeated prompt.
+//	                         The "s2s" capability exercises AudioToAudioStream
+//	                         with BACKEND_TEST_AUDIO_* as the spoken input
+//	                         (a text turn with a tool, then its result).
 //
 // The suite is intentionally model-format-agnostic: it only ever passes the
 // file path to LoadModel, so GGUF, ONNX, safetensors, .bin etc. all work so
@@ -90,10 +137,12 @@ const (
 	capLoad           = "load"
 	capPredict        = "predict"
 	capStream         = "stream"
+	capCtxOverflow    = "context_overflow"
 	capEmbeddings     = "embeddings"
 	capTools          = "tools"
 	capTranscription  = "transcription"
 	capTTS            = "tts"
+	capS2S            = "s2s"
 	capImage          = "image"
 	capFaceDetect     = "face_detect"
 	capFaceEmbed      = "face_embed"
@@ -105,9 +154,19 @@ const (
 	capVoiceAnalyze   = "voice_analyze"
 	capAudioTransform = "audio_transform"
 	capLogprobs       = "logprobs"
+	capLongPrefill    = "long_prefill"
 	capLogitBias      = "logit_bias"
 	capTokenize       = "tokenize"
 	capTokenClassify  = "token_classify"
+	capGrammar        = "grammar"
+	capGrammarStress  = "grammar_stress"
+	capPagedOver      = "paged_overcommit"
+	capPagedParity    = "paged_parity"
+	capPagedBudget    = "paged_budget"
+	capPagedCache     = "paged_cache"
+	capPagedAttach    = "paged_attach"
+	capPagedResume    = "paged_resume"
+	capPagedStash     = "paged_stash"
 
 	defaultPrompt             = "The capital of France is"
 	streamPrompt              = "Once upon a time"
@@ -164,6 +223,7 @@ var _ = Describe("Backend container", Ordered, func() {
 		modelFile  string // set when a local file is used
 		modelName  string // set when a HuggingFace model id is used
 		mmprojFile string // optional multimodal projector
+		mediaMark  string // the media marker the backend reported at load
 		audioFile  string // optional audio fixture for transcription specs
 		// Face fixtures: two photos of the same person + one different person.
 		faceFile1 string
@@ -402,6 +462,7 @@ var _ = Describe("Backend container", Ordered, func() {
 			NGPULayers:     0,
 			MMap:           true,
 			NBatch:         128,
+			Embeddings:     caps[capEmbeddings],
 			Options:        options,
 			MMProj:         mmprojFile,
 			CacheTypeKey:   os.Getenv("BACKEND_TEST_CACHE_TYPE_K"),
@@ -409,6 +470,12 @@ var _ = Describe("Backend container", Ordered, func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.GetSuccess()).To(BeTrue(), "LoadModel failed: %s", res.GetMessage())
+		if mmprojFile != "" {
+			meta, err := client.ModelMetadata(ctx, &pb.ModelOptions{Model: modelRef, ModelFile: modelPath})
+			if err == nil {
+				mediaMark = meta.GetMediaMarker()
+			}
+		}
 	})
 
 	It("generates output via Predict", func() {
@@ -428,6 +495,47 @@ var _ = Describe("Backend container", Ordered, func() {
 		Expect(res.GetMessage()).NotTo(BeEmpty(), "Predict produced empty output")
 		GinkgoWriter.Printf("Predict: %q (tokens=%d, prompt_tokens=%d)\n",
 			res.GetMessage(), res.GetTokens(), res.GetPromptTokens())
+	})
+
+	// Regression guard for GPU backends compiled without an explicit device
+	// architecture. LocalAI built ds4's CUDA objects with no -arch/-gencode, so
+	// on a GB10 (sm_121) the kernels ran as JIT'd PTX for nvcc's default
+	// architecture and silently corrupted any prefill batch of 128 tokens or
+	// more: the model produced text unrelated to the prompt. Short prompts stayed
+	// correct, so every other spec here passed. Only a prompt long enough to need
+	// a multi-batch prefill exposes it.
+	It("answers a prompt long enough to span multiple prefill batches", func() {
+		if !caps[capLongPrefill] {
+			Skip("long_prefill capability not enabled")
+		}
+		const needle = "PLATYPUS"
+		filler := strings.Repeat("The merchants kept careful ledgers of every voyage they financed. ", 20)
+		longPrompt := "Read this passage.\n\n" + filler +
+			"\nThe secret word is " + needle + ".\n" + filler +
+			"\nQuestion: what is the secret word?\nAnswer: The secret word is"
+
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+		defer cancel()
+		res, err := client.Predict(ctx, &pb.PredictOptions{
+			Prompt:      longPrompt,
+			Tokens:      300,
+			Temperature: 0.1,
+			TopK:        40,
+			TopP:        0.9,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.GetMessage()).NotTo(BeEmpty(), "long prompt produced empty output")
+		// Only meaningful if the prompt really did exceed one batch. Backends that
+		// do not report prompt tokens still run the substring assertion below.
+		if res.GetPromptTokens() > 0 {
+			Expect(res.GetPromptTokens()).To(BeNumerically(">", 128),
+				"prompt is too short to span multiple prefill batches; this spec would not prove anything")
+		}
+		Expect(strings.ToUpper(string(res.GetMessage()))).To(ContainSubstring(needle),
+			"a long prompt lost information the model repeats correctly from a short one - "+
+				"batched prefill is corrupting state (check the backend's device architecture flags)")
+		GinkgoWriter.Printf("LongPrefill: prompt_tokens=%d tokens=%d msg=%q\n",
+			res.GetPromptTokens(), res.GetTokens(), res.GetMessage())
 	})
 
 	// Regression guard for the raw-prompt tokenize RPC. The llama.cpp handler
@@ -490,6 +598,39 @@ var _ = Describe("Backend container", Ordered, func() {
 		GinkgoWriter.Printf("Stream: %d chunks, combined=%q\n", chunks, combined)
 	})
 
+	It("fails a stream whose prompt exceeds the context without emitting content", func() {
+		if !caps[capCtxOverflow] {
+			Skip("context_overflow capability not enabled")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		// Far more tokens than any test context (default 512).
+		stream, err := client.PredictStream(ctx, &pb.PredictOptions{
+			Prompt: strings.Repeat("overflow ", 8*int(envInt32("BACKEND_TEST_CTX_SIZE", 512))+64),
+			Tokens: 8,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		var content string
+		var streamErr error
+		for {
+			msg, err := stream.Recv()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				streamErr = err
+				break
+			}
+			content += string(msg.GetMessage())
+		}
+		Expect(streamErr).To(HaveOccurred(), "an over-long prompt must fail the stream")
+		Expect(streamErr.Error()).To(ContainSubstring("exceeds the available context size"))
+		// Before the fix the backend wrote the error text as a Reply message
+		// first. LocalAI forwarded it as assistant content on a 200 stream.
+		Expect(content).To(BeEmpty(), "error text was streamed as content: %q", content)
+	})
+
 	// Logprobs: backends that wire OpenAI-compatible logprobs return a
 	// JSON-encoded payload in Reply.logprobs (see backend.proto). The exact
 	// shape is backend-specific; we only assert that the field is populated
@@ -550,7 +691,28 @@ var _ = Describe("Backend container", Ordered, func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.GetEmbeddings()).NotTo(BeEmpty(), "Embedding returned empty vector")
-		GinkgoWriter.Printf("Embedding: %d dims\n", len(res.GetEmbeddings()))
+
+		expectedLayout := strings.ToLower(strings.TrimSpace(os.Getenv("BACKEND_TEST_EMBEDDING_LAYOUT")))
+		if expectedLayout != "" {
+			var layout pb.EmbeddingLayout
+			switch expectedLayout {
+			case "final":
+				layout = pb.EmbeddingLayout_EMBEDDING_LAYOUT_FINAL
+				Expect(res.GetTokens()).To(Equal(int32(1)), "a final embedding must contain one vector")
+			case "per_token":
+				layout = pb.EmbeddingLayout_EMBEDDING_LAYOUT_PER_TOKEN
+				Expect(res.GetTokens()).To(BeNumerically(">", 1), "the test prompt should produce multiple token vectors")
+			default:
+				Fail(fmt.Sprintf("unsupported BACKEND_TEST_EMBEDDING_LAYOUT %q", expectedLayout))
+			}
+
+			Expect(res.GetLayout()).To(Equal(layout))
+			Expect(res.GetDim()).To(BeNumerically(">", 0))
+			Expect(res.GetEmbeddings()).To(HaveLen(int(res.GetTokens() * res.GetDim())))
+		}
+
+		GinkgoWriter.Printf("Embedding: layout=%s vectors=%d dim=%d\n",
+			res.GetLayout(), res.GetTokens(), res.GetDim())
 	})
 
 	// TokenClassify is the PII-NER RPC (privacy-filter backend). The crown-jewel
@@ -698,6 +860,63 @@ var _ = Describe("Backend container", Ordered, func() {
 			"Expected a tool call named %q in ChatDelta.tool_calls", toolName)
 	})
 
+	It("constrains Predict to a tool-call grammar built from a JSON schema", func() {
+		if !caps[capGrammar] {
+			Skip("grammar capability not enabled")
+		}
+		gbnf, llg := toolCallGrammars(weatherFunctions())
+		run := predictWithGrammar(client, "What is the weather in Paris, in celsius?", gbnf, llg, 128)
+		GinkgoWriter.Printf("Grammar: %q (tokens=%d, %.2f ms/token)\n", run.Output, run.Tokens, run.MsPerToken)
+		name, args := parseToolCall(run.Output)
+		Expect(name).To(Equal("get_weather"))
+		Expect(args).To(HaveKeyWithValue("city", BeAssignableToTypeOf("")))
+		Expect(args).To(HaveKeyWithValue("unit", BeElementOf("celsius", "fahrenheit")))
+	})
+
+	It("samples with the grammar engine that grammar_engine selects", func() {
+		if !caps[capGrammar] {
+			Skip("grammar capability not enabled")
+		}
+		engine := os.Getenv("BACKEND_TEST_GRAMMAR_ENGINE")
+		if engine == "" {
+			Skip("BACKEND_TEST_GRAMMAR_ENGINE not set")
+		}
+		// Two forms that cannot be confused: the output shows which one the
+		// backend sampled with.
+		run := predictWithGrammar(client, "Say a word.",
+			`root ::= "\"gbnf\""`, "%llguidance {}\nstart: \"\\\"llg\\\"\"\n", 8)
+		GinkgoWriter.Printf("Engine: %q\n", run.Output)
+		switch engine {
+		case "gbnf":
+			Expect(run.Output).To(Equal(`"gbnf"`))
+		case "llguidance":
+			Expect(run.Output).To(Equal(`"llg"`))
+		default:
+			Fail("BACKEND_TEST_GRAMMAR_ENGINE must be gbnf or llguidance, not " + engine)
+		}
+	})
+
+	It("constrains Predict to the grammar of a large tool set", func() {
+		if !caps[capGrammarStress] {
+			Skip("grammar_stress capability not enabled")
+		}
+		n := 48
+		if v := os.Getenv("BACKEND_TEST_GRAMMAR_STRESS_TOOLS"); v != "" {
+			_, err := fmt.Sscanf(v, "%d", &n)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		funcs := stressFunctions(n)
+		gbnf, llg := toolCallGrammars(funcs)
+		run := predictWithGrammar(client,
+			"Call tool_07 for item A-1 titled Report, count 3, ratio 0.5, enabled, high priority, owned by Ann (ann@example.com, core team).",
+			gbnf, llg, 384)
+		GinkgoWriter.Printf("Grammar stress: tools=%d gbnf_bytes=%d tokens=%d wall=%s %.2f ms/token\n%s\n",
+			n, len(gbnf), run.Tokens, run.Wall, run.MsPerToken, run.Output)
+		AddReportEntry("grammar_stress", fmt.Sprintf("tools=%d tokens=%d wall=%s ms_per_token=%.2f", n, run.Tokens, run.Wall, run.MsPerToken))
+		name, _ := parseToolCall(run.Output)
+		Expect(name).To(HavePrefix("tool_"))
+	})
+
 	It("transcribes audio via AudioTranscription", func() {
 		if !caps[capTranscription] {
 			Skip("transcription capability not enabled")
@@ -717,6 +936,10 @@ var _ = Describe("Backend container", Ordered, func() {
 			"AudioTranscription returned empty text")
 		GinkgoWriter.Printf("AudioTranscription: text=%q language=%q duration=%v\n",
 			res.GetText(), res.GetLanguage(), res.GetDuration())
+		if want := os.Getenv("BACKEND_TEST_TRANSCRIPT_CONTAINS"); want != "" {
+			Expect(containsAnyFold(res.GetText(), strings.Split(want, ",")...)).To(BeTrue(),
+				"transcript %q contains none of %q", res.GetText(), want)
+		}
 	})
 
 	It("streams audio transcription via AudioTranscriptionStream", func() {
@@ -1077,6 +1300,7 @@ var _ = Describe("Backend container", Ordered, func() {
 		Expect(info.Size()).To(BeNumerically(">", int64(1024)),
 			"TTS output too small: %d bytes", info.Size())
 		GinkgoWriter.Printf("TTS: wrote %s (%d bytes)\n", dst, info.Size())
+		assertTTSAudio(dst)
 	})
 
 	It("streams PCM via TTSStream", func() {
@@ -1111,6 +1335,167 @@ var _ = Describe("Backend container", Ordered, func() {
 		Expect(totalBytes).To(BeNumerically(">", 1024),
 			"streamed audio too short: %d bytes", totalBytes)
 		GinkgoWriter.Printf("TTSStream: %d chunks, %d bytes\n", chunks, totalBytes)
+	})
+
+	It("runs a speech-to-speech session via AudioToAudioStream", func() {
+		if !caps[capS2S] {
+			Skip("s2s capability not enabled")
+		}
+		Expect(audioFile).NotTo(BeEmpty(),
+			"BACKEND_TEST_AUDIO_FILE or BACKEND_TEST_AUDIO_URL must be set when s2s cap is enabled")
+		raw, err := os.ReadFile(audioFile)
+		Expect(err).NotTo(HaveOccurred())
+		pcm, rate := laudio.ParseWAV(raw)
+		Expect(rate).To(BeNumerically(">", 0), "%s is not a WAV file", audioFile)
+		samples := sound.ResampleInt16(sound.BytesToInt16sLE(pcm), rate, 16000)
+		input := sound.Int16toBytesLE(samples)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		stream, err := client.AudioToAudioStream(ctx)
+		Expect(err).NotTo(HaveOccurred())
+
+		tools, err := json.Marshal([]map[string]any{{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "get_time",
+				"description": "Returns the current time.",
+				"parameters":  map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+		}})
+		Expect(err).NotTo(HaveOccurred())
+		send := func(req *pb.AudioToAudioRequest) {
+			GinkgoHelper()
+			Expect(stream.Send(req)).To(Succeed())
+		}
+		control := func(event string, payload any) {
+			GinkgoHelper()
+			b, err := json.Marshal(payload)
+			Expect(err).NotTo(HaveOccurred())
+			send(&pb.AudioToAudioRequest{Payload: &pb.AudioToAudioRequest_Control{
+				Control: &pb.AudioToAudioControl{Event: event, Payload: b}}})
+		}
+
+		// A single reader goroutine, so Recv is never called concurrently.
+		type s2sEvent struct {
+			event string
+			pcm   []byte
+			meta  map[string]any
+			err   error
+		}
+		events := make(chan s2sEvent, 1024)
+		go func() {
+			defer GinkgoRecover()
+			defer close(events)
+			for {
+				r, err := stream.Recv()
+				if err != nil {
+					if err != io.EOF {
+						events <- s2sEvent{err: err}
+					}
+					return
+				}
+				e := s2sEvent{event: r.GetEvent(), pcm: r.GetPcm()}
+				if len(r.GetMeta()) > 0 {
+					_ = json.Unmarshal(r.GetMeta(), &e.meta)
+				}
+				events <- e
+			}
+		}()
+		// collect reads until response.done and returns the events of that response.
+		collect := func() []s2sEvent {
+			GinkgoHelper()
+			var got []s2sEvent
+			timeout := time.After(10 * time.Minute)
+			for {
+				select {
+				case e, ok := <-events:
+					Expect(ok).To(BeTrue(), "stream closed before response.done")
+					Expect(e.err).NotTo(HaveOccurred())
+					Expect(e.event).NotTo(Equal("error"), "backend error: %v", e.meta)
+					got = append(got, e)
+					if e.event == "response.done" {
+						return got
+					}
+				case <-timeout:
+					Fail("timed out waiting for response.done")
+				}
+			}
+		}
+
+		send(&pb.AudioToAudioRequest{Payload: &pb.AudioToAudioRequest_Config{Config: &pb.AudioToAudioConfig{
+			InputSampleRate:  16000,
+			OutputSampleRate: 24000,
+			Tools:            string(tools),
+		}}})
+		created := <-events
+		Expect(created.err).NotTo(HaveOccurred())
+		Expect(created.event).To(Equal("session.created"))
+		Expect(created.meta["input_sample_rate"]).To(BeNumerically("==", 16000))
+		Expect(created.meta["output_sample_rate"]).To(BeNumerically("==", 24000))
+
+		// Turn 1: spoken input in 20 ms frames, commit, then ask for a bounded reply.
+		frame := 16000 * 20 / 1000 * 2
+		for off := 0; off < len(input); off += frame {
+			end := min(off+frame, len(input))
+			send(&pb.AudioToAudioRequest{Payload: &pb.AudioToAudioRequest_Frame{
+				Frame: &pb.AudioToAudioFrame{Pcm: input[off:end]}}})
+		}
+		control("input_audio_buffer.commit", map[string]any{})
+		control("response.create", map[string]any{"max_output_tokens": 200})
+		turn1 := collect()
+		var gotCommit bool
+		var audio []byte
+		for _, e := range turn1 {
+			switch e.event {
+			case "input_audio_buffer.committed":
+				gotCommit = true
+			case "response.audio.delta":
+				audio = append(audio, e.pcm...)
+			}
+		}
+		Expect(gotCommit).To(BeTrue(), "no input_audio_buffer.committed")
+		Expect(turn1[len(turn1)-1].meta["status"]).To(Equal("completed"))
+		Expect(audio).NotTo(BeEmpty(), "no response.audio.delta in turn 1")
+		Expect(sound.CalculateRMS16(sound.BytesToInt16sLE(audio))).To(BeNumerically(">", 100),
+			"turn 1 audio is silent")
+
+		// Turn 2: a text item that needs the tool.
+		control("conversation.item.create", map[string]any{"item": map[string]any{
+			"type": "message", "role": "user",
+			"content": []map[string]any{{"type": "input_text", "text": "Call the get_time tool."}},
+		}})
+		control("response.create", map[string]any{"max_output_tokens": 200})
+		turn2 := collect()
+		var callID string
+		var calls int
+		for _, e := range turn2 {
+			if e.event == "response.function_call_arguments.done" {
+				calls++
+				Expect(e.meta["name"]).To(Equal("get_time"))
+				callID, _ = e.meta["call_id"].(string)
+			}
+		}
+		Expect(calls).To(Equal(1), "expected one get_time call")
+		Expect(callID).NotTo(BeEmpty())
+
+		// Turn 3: the tool result, then a spoken answer.
+		control("conversation.item.create", map[string]any{"item": map[string]any{
+			"type": "function_call_output", "call_id": callID, "output": `{"time":"12:00"}`,
+		}})
+		control("response.create", map[string]any{"max_output_tokens": 200})
+		turn3 := collect()
+		var out3 []byte
+		for _, e := range turn3 {
+			if e.event == "response.audio.delta" {
+				out3 = append(out3, e.pcm...)
+			}
+		}
+		Expect(turn3[len(turn3)-1].meta["status"]).To(Equal("completed"))
+		Expect(out3).NotTo(BeEmpty(), "no audio after the tool result")
+		GinkgoWriter.Printf("s2s: turn1 audio=%d bytes, tool call %s, turn3 audio=%d bytes\n",
+			len(audio), callID, len(out3))
+		Expect(stream.CloseSend()).To(Succeed())
 	})
 
 	It("transforms audio via AudioTransform (batch)", func() {
@@ -1201,6 +1586,222 @@ var _ = Describe("Backend container", Ordered, func() {
 		Expect(rxFrames).To(BeNumerically(">=", nFrames),
 			"AudioTransformStream returned %d frames for %d sent", rxFrames, nFrames)
 		GinkgoWriter.Printf("AudioTransformStream: rx %d frames, %d bytes\n", rxFrames, rxBytes)
+	})
+
+	// Paged serving (llama.cpp paged_kv). The KV pool holds about two of these
+	// requests at once, so without admission control the server runs out of
+	// cells and fails every request with "Context size has been exceeded".
+	It("completes more concurrent requests than the KV pool holds", func() {
+		if !caps[capPagedOver] {
+			Skip("paged_overcommit capability not enabled")
+		}
+		ctxSize := int(envInt32("BACKEND_TEST_CTX_SIZE", 512))
+		prompts := make([]string, 8)
+		for i := range prompts {
+			prompts[i] = pagedPrompt(i, ctxSize/4)
+		}
+		res := pagedConcurrent(client, prompts, 32, 10*time.Minute)
+		for i, r := range res {
+			Expect(r.err).NotTo(HaveOccurred(), "request %d failed", i)
+			Expect(r.chunk).To(HaveLen(32), "request %d did not get all its tokens", i)
+		}
+	})
+
+	It("keeps greedy output when requests share the pool or are preempted", func() {
+		if !caps[capPagedParity] {
+			Skip("paged_parity capability not enabled")
+		}
+		ctxSize := int(envInt32("BACKEND_TEST_CTX_SIZE", 512))
+		prompts := make([]string, 6)
+		for i := range prompts {
+			// about a fifth of the pool each: four fit with the 16-token reserve
+			// of the make target, but not with their 96 output tokens, so some preempt
+			prompts[i] = pagedPrompt(100+i, ctxSize/5)
+		}
+		serial := make([]pagedStream, len(prompts))
+		for i, p := range prompts {
+			serial[i] = pagedPredict(client, p, 96, 5*time.Minute)
+			Expect(serial[i].err).NotTo(HaveOccurred())
+		}
+		together := pagedConcurrent(client, prompts, 96, 10*time.Minute)
+		same := 0
+		for i := range prompts {
+			Expect(together[i].err).NotTo(HaveOccurred(), "concurrent request %d failed", i)
+			if together[i].text == serial[i].text {
+				same++
+			} else {
+				GinkgoWriter.Printf("paged parity: request %d differs\n serial:     %q\n concurrent: %q\n", i, serial[i].text, together[i].text)
+			}
+		}
+		// A different batch composition can flip a near tie, so one stream may differ.
+		Expect(same).To(BeNumerically(">=", len(prompts)-1), "greedy output changed under paged serving")
+	})
+
+	// Preempted requests resume by recompute on every memory type, including
+	// the recurrent state of hybrid models, instead of failing with the
+	// retryable "KV pool full" error. Greedy text may change at near ties, so
+	// this checks completion only. A follow-up that branches right after one
+	// prompt reuses its prefix through the context checkpoint the recompute
+	// makes again.
+	It("resumes preempted requests instead of failing them", func() {
+		if !caps[capPagedResume] {
+			Skip("paged_resume capability not enabled")
+		}
+		ctxSize := int(envInt32("BACKEND_TEST_CTX_SIZE", 512))
+		prompts := make([]string, 6)
+		for i := range prompts {
+			prompts[i] = pagedPrompt(700+i, ctxSize/5)
+		}
+		res := pagedConcurrent(client, prompts, 96, 10*time.Minute)
+		for i, r := range res {
+			Expect(r.err).NotTo(HaveOccurred(), "request %d failed instead of resuming", i)
+			Expect(r.chunk).To(HaveLen(96), "request %d did not get all its tokens", i)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		next, err := client.Predict(ctx, &pb.PredictOptions{
+			Prompt: prompts[len(prompts)-1] + " Question: next.", Tokens: 4, Temperature: 0, TopK: 1, Seed: 1, PromptCacheAll: true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		GinkgoWriter.Printf("paged resume: follow-up prompt processing %.1f ms\n", next.GetTimingPromptProcessing())
+	})
+
+	// A request with an image cannot be rebuilt by recompute (its KV holds
+	// the encoded image), so under pool pressure it is saved to the RAM stash
+	// with its sequence state and restored when there is room again,
+	// instead of failing with the retryable "KV pool full" error.
+	It("stashes image requests that are preempted instead of failing them", func() {
+		if !caps[capPagedStash] {
+			Skip("paged_stash capability not enabled")
+		}
+		Expect(mmprojFile).NotTo(BeEmpty(), "paged_stash needs a vision model and its mmproj")
+		marker := mediaMark
+		if marker == "" {
+			marker = "<__media__>"
+		}
+		ctxSize := int(envInt32("BACKEND_TEST_CTX_SIZE", 512))
+		img := pagedImage()
+		res := make([]pagedStream, 6)
+		var wg sync.WaitGroup
+		for i := range res {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				res[i] = pagedPredictOpts(client, &pb.PredictOptions{
+					Prompt: marker + " Describe the picture. " + pagedPrompt(800+i, ctxSize/8),
+					Images: []string{img}, Tokens: 96, Temperature: 0, TopK: 1, Seed: 1, IgnoreEOS: true,
+				}, 10*time.Minute)
+			}(i)
+		}
+		wg.Wait()
+		for i, r := range res {
+			Expect(r.err).NotTo(HaveOccurred(), "image request %d failed instead of being stashed", i)
+			Expect(r.chunk).To(HaveLen(96), "image request %d did not get all its tokens", i)
+		}
+	})
+
+	It("keeps decoding while a long prompt is read with a prefill budget", func() {
+		if !caps[capPagedBudget] {
+			Skip("paged_budget capability not enabled")
+		}
+		budget := pagedOption(options, "prefill_budget", 0)
+		Expect(budget).To(BeNumerically(">", 0), "paged_budget needs prefill_budget in BACKEND_TEST_OPTIONS")
+		ctxSize := int(envInt32("BACKEND_TEST_CTX_SIZE", 512))
+		long := pagedPrompt(200, ctxSize/3)
+		tctx, tcancel := context.WithTimeout(context.Background(), time.Minute)
+		tok, err := client.TokenizeString(tctx, &pb.PredictOptions{Prompt: long})
+		tcancel()
+		Expect(err).NotTo(HaveOccurred())
+		nLong := len(tok.GetTokens())
+
+		chat := make([]pagedStream, 2)
+		var wg sync.WaitGroup
+		for i := range chat {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				chat[i] = pagedPredict(client, pagedPrompt(300+i, 20), 120, 10*time.Minute)
+			}(i)
+		}
+		time.Sleep(2 * time.Second) // let the two streams start decoding
+		lr := pagedPredict(client, long, 4, 10*time.Minute)
+		wg.Wait()
+		Expect(lr.err).NotTo(HaveOccurred())
+		Expect(lr.chunk).NotTo(BeEmpty())
+
+		// Without a budget the long prompt takes about nLong/n_batch steps; with it,
+		// at least nLong/budget steps, and each step gives every stream one token.
+		minSteps := nLong / budget
+		for i, c := range chat {
+			Expect(c.err).NotTo(HaveOccurred())
+			got := chunksBetween(c, lr.sent, lr.chunk[0])
+			GinkgoWriter.Printf("paged budget: stream %d got %d tokens while %d prompt tokens were read (budget %d)\n", i, got, nLong, budget)
+			Expect(got).To(BeNumerically(">=", minSteps/2),
+				"decoding stalled during the long prompt: the prefill budget is not applied")
+		}
+	})
+
+	// Prefix sharing between live slots: a request whose prompt starts with the
+	// prompt of a request that is still generating starts from that slot's
+	// cells instead of reading the shared part again.
+	It("shares a prompt prefix with a request that is still generating", func() {
+		if !caps[capPagedAttach] {
+			Skip("paged_attach capability not enabled")
+		}
+		ctxSize := int(envInt32("BACKEND_TEST_CTX_SIZE", 512))
+		predict := func(p string) *pb.Reply {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			res, err := client.Predict(ctx, &pb.PredictOptions{
+				Prompt: p, Tokens: 4, Temperature: 0, TopK: 1, Seed: 1, PromptCacheAll: true,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			return res
+		}
+		system := pagedPrompt(600, ctxSize/4)
+		cold := predict(pagedPrompt(601, ctxSize/4) + " Question: one.")
+		done := make(chan pagedStream, 1)
+		go func() {
+			done <- pagedPredictCached(client, system+" Question: two.", 120, 5*time.Minute)
+		}()
+		time.Sleep(3 * time.Second) // the first request is decoding now
+		warm := predict(system + " Question: three.")
+		first := <-done
+		Expect(first.err).NotTo(HaveOccurred())
+		GinkgoWriter.Printf("paged attach: prompt processing %.1f ms cold, %.1f ms with the shared prefix\n",
+			cold.GetTimingPromptProcessing(), warm.GetTimingPromptProcessing())
+		Expect(warm.GetTimingPromptProcessing()).To(BeNumerically("<", cold.GetTimingPromptProcessing()/2),
+			"the shared prefix was read again instead of attached")
+	})
+
+	// With paged serving the RAM prompt cache is loaded when a request is
+	// admitted, not when it is assigned a slot (a waiting request holds no
+	// cells). The cache must still give a repeated prompt its cached prefix.
+	It("reuses the prompt cache when the cache load waits for admission", func() {
+		if !caps[capPagedCache] {
+			Skip("paged_cache capability not enabled")
+		}
+		ctxSize := int(envInt32("BACKEND_TEST_CTX_SIZE", 512))
+		predict := func(p string) *pb.Reply {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			res, err := client.Predict(ctx, &pb.PredictOptions{
+				Prompt: p, Tokens: 4, Temperature: 0, TopK: 1, Seed: 1, PromptCacheAll: true,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			return res
+		}
+		long := pagedPrompt(400, ctxSize/3)
+		first := predict(long)
+		// Other prompts move the first one out of its slot into the RAM cache.
+		for i := 0; i < 4; i++ {
+			predict(pagedPrompt(500+i, 20))
+		}
+		again := predict(long)
+		GinkgoWriter.Printf("paged cache: prompt processing %.1f ms, then %.1f ms from the cache\n",
+			first.GetTimingPromptProcessing(), again.GetTimingPromptProcessing())
+		Expect(again.GetTimingPromptProcessing()).To(BeNumerically("<", first.GetTimingPromptProcessing()/2),
+			"the repeated prompt was read again instead of coming from the prompt cache")
 	})
 })
 
@@ -1545,4 +2146,57 @@ func keys(m map[string]bool) []string {
 		}
 	}
 	return out
+}
+
+// containsAnyFold reports whether text contains any of words, ignoring case
+// and surrounding spaces.
+func containsAnyFold(text string, words ...string) bool {
+	lower := strings.ToLower(text)
+	for _, w := range words {
+		if w = strings.ToLower(strings.TrimSpace(w)); w != "" && strings.Contains(lower, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func envFloat(name string) (float64, bool) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return 0, false
+	}
+	var v float64
+	if _, err := fmt.Sscanf(raw, "%g", &v); err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// assertTTSAudio applies the optional duration and RMS bounds from
+// BACKEND_TEST_TTS_{MIN,MAX}_SECONDS and BACKEND_TEST_TTS_MIN_RMS to a WAV.
+func assertTTSAudio(path string) {
+	GinkgoHelper()
+	minSec, hasMin := envFloat("BACKEND_TEST_TTS_MIN_SECONDS")
+	maxSec, hasMax := envFloat("BACKEND_TEST_TTS_MAX_SECONDS")
+	minRMS, hasRMS := envFloat("BACKEND_TEST_TTS_MIN_RMS")
+	if !hasMin && !hasMax && !hasRMS {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	Expect(err).NotTo(HaveOccurred())
+	pcm, rate := laudio.ParseWAV(raw)
+	Expect(rate).To(BeNumerically(">", 0), "TTS output is not a WAV")
+	samples := sound.BytesToInt16sLE(pcm)
+	seconds := float64(len(samples)) / float64(rate)
+	rms := sound.CalculateRMS16(samples)
+	GinkgoWriter.Printf("TTS audio: %.2f s, rms %.0f\n", seconds, rms)
+	if hasMin {
+		Expect(seconds).To(BeNumerically(">=", minSec), "TTS audio too short")
+	}
+	if hasMax {
+		Expect(seconds).To(BeNumerically("<=", maxSec), "TTS audio too long (missing EOS?)")
+	}
+	if hasRMS {
+		Expect(rms).To(BeNumerically(">=", minRMS), "TTS audio is silent")
+	}
 }

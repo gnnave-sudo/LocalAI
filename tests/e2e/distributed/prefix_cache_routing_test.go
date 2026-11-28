@@ -47,7 +47,7 @@ type prefixStubClientFactory struct {
 	client *prefixStubBackend
 }
 
-func (f *prefixStubClientFactory) NewClient(_ string, _ bool) grpcPkg.Backend {
+func (f *prefixStubClientFactory) NewClient(_, _ string, _ bool) grpcPkg.Backend {
 	return f.client
 }
 
@@ -78,7 +78,7 @@ var _ = Describe("Prefix-cache aware routing", Label("Distributed"), func() {
 	routeAndSettle := func(chain []uint64) string {
 		GinkgoHelper()
 		ctx := distributedhdr.WithPrefixChain(context.Background(), chain)
-		result, err := router.Route(ctx, model, model, "llama-cpp",
+		result, err := router.Route(ctx, model, model, "llama-cpp", "",
 			&pb.ModelOptions{ModelFile: model}, false)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(result).ToNot(BeNil())

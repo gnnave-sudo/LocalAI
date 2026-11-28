@@ -21,6 +21,7 @@
 #include "backend.grpc.pb.h"
 #include "utils.hpp"
 #include "sampling.h"
+#include "flash_attn_mode.h"
 // include std::regex
 #include <cstddef>
 #include <thread>
@@ -2365,8 +2366,18 @@ static void params_parse(const backend::ModelOptions* request,
     }
     params.use_mlock = request->mlock();
     params.use_mmap = request->mmap();
-    params.flash_attn = (request->flashattention() == "true" || request->flashattention() == "1");
+    if (const auto flash_attn = ik_grpc::parse_flash_attn(request->flashattention())) {
+        params.flash_attn = *flash_attn;
+    } else if (!request->flashattention().empty()) {
+        LOG_WARNING("unknown flash_attention value, keeping the default", {{"value", request->flashattention()}});
+    }
     params.no_kv_offload = request->nokvoffload();
+    // numa: true in the model config. LoadModel hands params.numa to
+    // llama_numa_init; distribute is what ik_llama.cpp's --numa picks by default.
+    if (request->numa()) {
+        params.numa = GGML_NUMA_STRATEGY_DISTRIBUTE;
+        LOG_INFO("numa: distribute", {});
+    }
     params.ctx_shift = false; // We control context-shifting in any case (and we disable it as it could just lead to infinite loops)
 
     params.embedding = request->embeddings();
@@ -2565,6 +2576,7 @@ public:
     grpc::Status Embedding(ServerContext* context, const backend::PredictOptions* request, backend::EmbeddingResult* embeddingResult) {
         auto identity = checkModelIdentity(request);
         if (!identity.ok()) return identity;
+        embeddingResult->set_layout(backend::EMBEDDING_LAYOUT_FINAL);
         json data = parse_options(false, request, llama);
         const int task_id = llama.queue_tasks.get_new_id();
         llama.queue_results.add_waiting_task_id(task_id);

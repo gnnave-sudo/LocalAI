@@ -2,6 +2,7 @@ package schema
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 
 	gopsutil "github.com/shirou/gopsutil/v3/process"
@@ -49,40 +50,50 @@ type GalleryResponse struct {
 	EstimatedSizeDisplay string `json:"estimated_size_display,omitempty"`
 }
 
+// VideoReference is one reference video, given as an ordered list of frames.
+type VideoReference struct {
+	Frames []string `json:"frames" yaml:"frames"`                   // ordered frame images: URL, base64 or data URI
+	FPS    int32    `json:"fps,omitempty" yaml:"fps,omitempty"`     // frame rate of the source frames; 0 means the backend default
+	Audio  string   `json:"audio,omitempty" yaml:"audio,omitempty"` // optional audio paired with this video
+}
+
 type VideoRequest struct {
 	BasicModelRequest
-	Prompt         string  `json:"prompt" yaml:"prompt"`                                     // text description of the video to generate
-	NegativePrompt string  `json:"negative_prompt" yaml:"negative_prompt"`                   // things to avoid in the output
-	StartImage     string  `json:"start_image" yaml:"start_image"`                           // URL or base64 of the first frame
-	EndImage       string  `json:"end_image" yaml:"end_image"`                               // URL or base64 of the last frame
-	Audio          string  `json:"audio,omitempty" yaml:"audio,omitempty"`                   // URL or base64 audio for audio-conditioned generation
-	Width          int32   `json:"width" yaml:"width"`                                       // output width in pixels
-	Height         int32   `json:"height" yaml:"height"`                                     // output height in pixels
-	NumFrames      int32   `json:"num_frames" yaml:"num_frames"`                             // total number of frames to generate
-	FPS            int32   `json:"fps" yaml:"fps"`                                           // frames per second
-	Seconds        string  `json:"seconds,omitempty" yaml:"seconds,omitempty"`               // duration in seconds (alternative to num_frames)
-	Size           string  `json:"size,omitempty" yaml:"size,omitempty"`                     // WxH shorthand (e.g. "512x512")
-	InputReference string  `json:"input_reference,omitempty" yaml:"input_reference,omitempty"` // reference image or video URL
-	Seed           int32   `json:"seed" yaml:"seed"`                                         // random seed for reproducibility
-	CFGScale       float32 `json:"cfg_scale" yaml:"cfg_scale"`                               // classifier-free guidance scale
-	Step           int32   `json:"step" yaml:"step"`                                         // number of diffusion steps
-	ResponseFormat string  `json:"response_format" yaml:"response_format"`                   // output format (url or b64_json)
-	Params         map[string]string `json:"params,omitempty" yaml:"params,omitempty"`         // backend-specific generation parameters
+	Prompt         string            `json:"prompt" yaml:"prompt"`                                       // text description of the video to generate
+	NegativePrompt string            `json:"negative_prompt" yaml:"negative_prompt"`                     // things to avoid in the output
+	StartImage     string            `json:"start_image" yaml:"start_image"`                             // URL or base64 of the first frame
+	EndImage       string            `json:"end_image" yaml:"end_image"`                                 // URL or base64 of the last frame
+	Audio          string            `json:"audio,omitempty" yaml:"audio,omitempty"`                     // URL or base64 audio for audio-conditioned generation
+	RefImages      []string          `json:"ref_images,omitempty" yaml:"ref_images,omitempty"`           // reference images (URL, base64 or data URI); exclusive with start_image/end_image
+	RefVideos      []VideoReference  `json:"ref_videos,omitempty" yaml:"ref_videos,omitempty"`           // reference videos as frame lists; exclusive with start_image/end_image
+	RefAudios      []string          `json:"ref_audios,omitempty" yaml:"ref_audios,omitempty"`           // reference audio clips (WAV); exclusive with start_image/end_image
+	Width          int32             `json:"width" yaml:"width"`                                         // output width in pixels
+	Height         int32             `json:"height" yaml:"height"`                                       // output height in pixels
+	NumFrames      int32             `json:"num_frames" yaml:"num_frames"`                               // total number of frames to generate
+	FPS            int32             `json:"fps" yaml:"fps"`                                             // frames per second
+	Seconds        string            `json:"seconds,omitempty" yaml:"seconds,omitempty"`                 // duration in seconds (alternative to num_frames)
+	Size           string            `json:"size,omitempty" yaml:"size,omitempty"`                       // WxH shorthand (e.g. "512x512")
+	InputReference string            `json:"input_reference,omitempty" yaml:"input_reference,omitempty"` // reference image or video URL
+	Seed           int32             `json:"seed" yaml:"seed"`                                           // random seed for reproducibility
+	CFGScale       float32           `json:"cfg_scale" yaml:"cfg_scale"`                                 // classifier-free guidance scale
+	Step           int32             `json:"step" yaml:"step"`                                           // number of diffusion steps
+	ResponseFormat string            `json:"response_format" yaml:"response_format"`                     // output format (url or b64_json)
+	Params         map[string]string `json:"params,omitempty" yaml:"params,omitempty"`                   // backend-specific generation parameters
 }
 
 // @Description 3D asset generation request body. Generation is image-conditioned
 // (TRELLIS.2 has no text-prompt path); the response is a binary glTF (.glb).
 type Model3DRequest struct {
 	BasicModelRequest
-	Image          string            `json:"image" yaml:"image"`                                           // conditioning image: URL, base64, or data URI (required)
-	Seed           int32             `json:"seed,omitempty" yaml:"seed,omitempty"`                         // random seed; <=0 picks a random seed
-	Step           int32             `json:"step,omitempty" yaml:"step,omitempty"`                         // flow sampling steps (backend default 12)
-	CFGScale       float32           `json:"cfg_scale,omitempty" yaml:"cfg_scale,omitempty"`               // classifier-free guidance scale (backend default 7.5)
-	TextureSteps   int32             `json:"texture_steps,omitempty" yaml:"texture_steps,omitempty"`       // texture flow sampling steps (backend default 12)
-	Quality        string            `json:"quality,omitempty" yaml:"quality,omitempty"`                   // mesh pipeline: auto|coarse|512|1024
-	Background     string            `json:"background,omitempty" yaml:"background,omitempty"`             // background handling: auto|keep|black|white
-	ResponseFormat string            `json:"response_format,omitempty" yaml:"response_format,omitempty"`   // output format (url or b64_json)
-	Params         map[string]string `json:"params,omitempty" yaml:"params,omitempty"`                     // backend-specific generation parameters
+	Image          string            `json:"image" yaml:"image"`                                         // conditioning image: URL, base64, or data URI (required)
+	Seed           int32             `json:"seed,omitempty" yaml:"seed,omitempty"`                       // random seed; <=0 picks a random seed
+	Step           int32             `json:"step,omitempty" yaml:"step,omitempty"`                       // flow sampling steps (backend default 12)
+	CFGScale       float32           `json:"cfg_scale,omitempty" yaml:"cfg_scale,omitempty"`             // classifier-free guidance scale (backend default 7.5)
+	TextureSteps   int32             `json:"texture_steps,omitempty" yaml:"texture_steps,omitempty"`     // texture flow sampling steps (backend default 12)
+	Quality        string            `json:"quality,omitempty" yaml:"quality,omitempty"`                 // mesh pipeline: auto|coarse|512|1024
+	Background     string            `json:"background,omitempty" yaml:"background,omitempty"`           // background handling: auto|keep|black|white
+	ResponseFormat string            `json:"response_format,omitempty" yaml:"response_format,omitempty"` // output format (url or b64_json)
+	Params         map[string]string `json:"params,omitempty" yaml:"params,omitempty"`                   // backend-specific generation parameters
 }
 
 // @Description Print-remesh an existing trellis2.cpp GLB. The multipart mesh
@@ -96,11 +107,11 @@ type Model3DRemeshRequest struct {
 // @Description TTS request body
 type TTSRequest struct {
 	BasicModelRequest
-	Input    string `json:"input" yaml:"input"` // text input
-	Voice    string `json:"voice" yaml:"voice"` // voice audio file or speaker id
-	Backend  string `json:"backend" yaml:"backend"` // backend engine override
-	Language string `json:"language,omitempty" yaml:"language,omitempty"`               // (optional) language to use with TTS model
-	Format   string `json:"response_format,omitempty" yaml:"response_format,omitempty"` // (optional) output format
+	Input      string `json:"input" yaml:"input"`                                         // text input
+	Voice      string `json:"voice" yaml:"voice"`                                         // voice audio file or speaker id
+	Backend    string `json:"backend" yaml:"backend"`                                     // backend engine override
+	Language   string `json:"language,omitempty" yaml:"language,omitempty"`               // (optional) language to use with TTS model
+	Format     string `json:"response_format,omitempty" yaml:"response_format,omitempty"` // (optional) output format
 	Stream     bool   `json:"stream,omitempty" yaml:"stream,omitempty"`                   // (optional) enable streaming TTS
 	SampleRate int    `json:"sample_rate,omitempty" yaml:"sample_rate,omitempty"`         // (optional) desired output sample rate
 	// Speed is the OpenAI `speed` field (0.25-4.0). It is a pointer so an
@@ -178,32 +189,32 @@ type StoresFindResponse struct {
 	Similarities []float32   `json:"similarities" yaml:"similarities"`
 }
 
-type NodeData struct {
-	Name          string
-	ID            string
-	TunnelAddress string
-	ServiceID     string
-	LastSeen      time.Time
-}
-
-func (d NodeData) IsOnline() bool {
-	now := time.Now()
-	// if the node was seen in the last 40 seconds, it's online
-	return now.Sub(d.LastSeen) < 40*time.Second
-}
-
-type P2PNodesResponse struct {
-	LlamaCPPNodes  []NodeData `json:"llama_cpp_nodes" yaml:"llama_cpp_nodes"`
-	FederatedNodes []NodeData `json:"federated_nodes" yaml:"federated_nodes"`
-	MLXNodes       []NodeData `json:"mlx_nodes" yaml:"mlx_nodes"`
-}
-
 type SysInfoModel struct {
 	ID string `json:"id"`
 	// Backend is the engine serving this model. The loader knows only the ID,
 	// so it is resolved from the model's config; empty when the model was
 	// loaded without one (a loose file, or a config since removed).
 	Backend string `json:"backend,omitempty"`
+	// Process is the backend process serving the model on this host. Absent
+	// when the model has no local process (a distributed worker holds it) or
+	// the process could not be read.
+	Process *SysInfoProcess `json:"process,omitempty"`
+	// SizeVRAM is DRM-accounted resident device memory in bytes. Nil means
+	// the backend process tree has no complete supported reading.
+	SizeVRAM *uint64 `json:"size_vram,omitempty"`
+}
+
+// SysInfoProcess is a point-in-time reading of one backend process.
+type SysInfoProcess struct {
+	PID int32 `json:"pid"`
+	// RSSBytes is resident host memory. Weights offloaded to a GPU are not
+	// in it.
+	RSSBytes      uint64  `json:"rss_bytes"`
+	MemoryPercent float32 `json:"memory_percent"`
+	// CPUPercent is the share of the whole host's CPU used since the previous
+	// reading, 0-100. Absent on the first reading of a process.
+	CPUPercent *float64  `json:"cpu_percent,omitempty"`
+	StartedAt  time.Time `json:"started_at,omitzero"`
 }
 
 type SystemInformationResponse struct {
@@ -214,10 +225,10 @@ type SystemInformationResponse struct {
 type DetectionRequest struct {
 	BasicModelRequest
 	Image     string    `json:"image"`               // URL or base64-encoded image to analyze
-	Prompt    string    `json:"prompt,omitempty"`     // Text prompt (for SAM 3 PCS mode)
-	Points    []float32 `json:"points,omitempty"`     // Point coordinates as [x,y,label,...] triples (label: 1=pos, 0=neg)
-	Boxes     []float32 `json:"boxes,omitempty"`      // Box coordinates as [x1,y1,x2,y2,...] quads
-	Threshold float32   `json:"threshold,omitempty"`  // Detection confidence threshold
+	Prompt    string    `json:"prompt,omitempty"`    // Text prompt (for SAM 3 PCS mode)
+	Points    []float32 `json:"points,omitempty"`    // Point coordinates as [x,y,label,...] triples (label: 1=pos, 0=neg)
+	Boxes     []float32 `json:"boxes,omitempty"`     // Box coordinates as [x1,y1,x2,y2,...] quads
+	Threshold float32   `json:"threshold,omitempty"` // Detection confidence threshold
 }
 
 type DetectionResponse struct {
@@ -249,6 +260,78 @@ type DepthRequest struct {
 	IncludePoints     bool     `json:"include_points,omitempty"`     // back-project to a 3D point cloud (DualDPT)
 	PointsConfThresh  float32  `json:"points_conf_thresh,omitempty"` // keep points with confidence >= this threshold
 	Exports           []string `json:"exports,omitempty"`            // requested exports: "glb", "colmap"
+}
+
+// ForecastRows is a list of equally long numeric rows (variates or
+// covariates), oldest step first. A JSON null is a missing value and is held
+// as a nil pointer.
+type ForecastRows [][]*float64
+
+// ForecastTarget is ForecastRows that also accepts a flat array as shorthand
+// for a single variate: [1, 2, 3] reads as [[1, 2, 3]].
+type ForecastTarget ForecastRows
+
+// UnmarshalJSON accepts both the nested form and the flat shorthand.
+func (t *ForecastTarget) UnmarshalJSON(data []byte) error {
+	var rows [][]*float64
+	if err := json.Unmarshal(data, &rows); err == nil {
+		*t = rows
+		return nil
+	}
+	var flat []*float64
+	if err := json.Unmarshal(data, &flat); err != nil {
+		return fmt.Errorf("target must be an array of numbers or an array of arrays of numbers")
+	}
+	*t = ForecastTarget{flat}
+	return nil
+}
+
+// ForecastSeries is one time series of a /v1/forecast request.
+type ForecastSeries struct {
+	ID     string         `json:"id,omitempty"` // echoed back in the matching result
+	Target ForecastTarget `json:"target"`       // [V][T] or [T], null = missing
+	// PastCovariates is [C][T]: numeric covariates known only for the past.
+	PastCovariates ForecastRows `json:"past_covariates,omitempty"`
+	// KnownCovariates is [C][T+H]: numeric covariates known for the future too.
+	KnownCovariates ForecastRows `json:"known_covariates,omitempty"`
+	// PastCategorical is [C][T]: integer category codes for the past.
+	PastCategorical ForecastRows `json:"past_categorical,omitempty"`
+	// KnownCategorical is [C][T+H]: integer category codes for the future too.
+	KnownCategorical ForecastRows `json:"known_categorical,omitempty"`
+}
+
+// ForecastRequest is the request body for the /v1/forecast endpoint.
+type ForecastRequest struct {
+	BasicModelRequest
+	PredictionLength   int              `json:"prediction_length"`             // steps to forecast
+	Quantiles          []float64        `json:"quantiles,omitempty"`           // levels to return; default 0.1, 0.5, 0.9
+	MaxContext         int              `json:"max_context,omitempty"`         // cap on history used; 0 = model default
+	SymmetricAveraging *bool            `json:"symmetric_averaging,omitempty"` // null = model default
+	ClipNonnegative    *bool            `json:"clip_nonnegative,omitempty"`    // null = model default
+	Series             []ForecastSeries `json:"series"`
+}
+
+// ForecastVariate holds the forecast of one variate.
+type ForecastVariate struct {
+	Index int `json:"index"`
+	// Values is [Q][H]: Values[q][h] is quantile_levels[q] at step h.
+	Values [][]float32 `json:"values"`
+}
+
+// ForecastSeriesResult is the forecast of one input series.
+type ForecastSeriesResult struct {
+	Index    int               `json:"index"` // position of the series in the request
+	ID       string            `json:"id,omitempty"`
+	Variates []ForecastVariate `json:"variates"`
+}
+
+// ForecastResponse is the JSON response for the /v1/forecast endpoint.
+type ForecastResponse struct {
+	Object           string                 `json:"object"`
+	Model            string                 `json:"model"`
+	PredictionLength int                    `json:"prediction_length"`
+	QuantileLevels   []float64              `json:"quantile_levels"`
+	Data             []ForecastSeriesResult `json:"data"`
 }
 
 // DepthResponse is the JSON response for the /v1/depth endpoint, mirroring the
@@ -289,14 +372,14 @@ type FaceVerifyRequest struct {
 }
 
 type FaceVerifyResponse struct {
-	Verified           bool       `json:"verified"`
-	Distance           float32    `json:"distance"`
-	Threshold          float32    `json:"threshold"`
-	Confidence         float32    `json:"confidence"`
-	Model              string     `json:"model"`
-	Img1Area           FacialArea `json:"img1_area"`
-	Img2Area           FacialArea `json:"img2_area"`
-	ProcessingTimeMs   float32    `json:"processing_time_ms,omitempty"`
+	Verified         bool       `json:"verified"`
+	Distance         float32    `json:"distance"`
+	Threshold        float32    `json:"threshold"`
+	Confidence       float32    `json:"confidence"`
+	Model            string     `json:"model"`
+	Img1Area         FacialArea `json:"img1_area"`
+	Img2Area         FacialArea `json:"img2_area"`
+	ProcessingTimeMs float32    `json:"processing_time_ms,omitempty"`
 	// Liveness fields are only populated when the request set
 	// anti_spoofing=true. Pointers keep them fully absent from the
 	// JSON response otherwise, so callers can tell "not checked"
@@ -353,10 +436,12 @@ type FaceEmbedResponse struct {
 // FaceRegisterRequest enrolls a face into the 1:N recognition store.
 type FaceRegisterRequest struct {
 	BasicModelRequest
-	Img    string            `json:"img"`
-	Name   string            `json:"name"`
-	Labels map[string]string `json:"labels,omitempty"`
-	Store  string            `json:"store,omitempty"` // vector store model; empty = local-store default
+	RegisteredAt time.Time         `json:"registered_at,omitempty"` // original enrollment time when replaying a saved embedding
+	Embedding    []float32         `json:"embedding,omitempty"`
+	Img          string            `json:"img"`
+	Name         string            `json:"name"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	Store        string            `json:"store,omitempty"` // vector store model; empty = local-store default
 }
 
 type FaceRegisterResponse struct {
@@ -456,6 +541,8 @@ type VoiceEmbedResponse struct {
 
 // VoiceRegisterRequest enrolls a speaker into the 1:N identification store.
 type VoiceRegisterRequest struct {
+	SpeakerProfiles *SpeakerProfiles `json:"speaker_profiles,omitempty"`
+	SpeakerSlot     *int             `json:"speaker_slot,omitempty"`
 	BasicModelRequest
 	Audio  string            `json:"audio"`
 	Name   string            `json:"name"`
@@ -512,18 +599,23 @@ type KnownBackend struct {
 	AutoDetect  bool   `json:"auto_detect"`
 	Description string `json:"description,omitempty"`
 	// Installed is true when the backend is currently present on disk — i.e. it
-	// appears in gallery.ListSystemBackends(systemState). Importer-registered or
-	// curated pref-only backends default to false unless they also show up on
-	// disk. The import form uses this to warn users that submitting an import
-	// may trigger an automatic backend download.
+	// appears in gallery.ListSystemBackends(systemState) — or, in distributed
+	// mode, on any worker node. Importer-registered or curated pref-only
+	// backends default to false unless they are installed somewhere. The import
+	// form uses this to warn users that submitting an import may trigger an
+	// automatic backend download.
 	Installed bool `json:"installed"`
 }
 
 // SettingsResponse is the response type for settings API operations
 type SettingsResponse struct {
-	Success bool   `json:"success"`
-	Error   string `json:"error,omitempty"`
-	Message string `json:"message,omitempty"`
+	Success         bool   `json:"success"`
+	Error           string `json:"error,omitempty"`
+	Message         string `json:"message,omitempty"`
+	RestartRequired bool   `json:"restart_required"`
+	// MemoryRevision is the revision of the cluster memory settings after a
+	// save (distributed mode), or the current one on a 409.
+	MemoryRevision int64 `json:"memory_revision,omitempty"`
 }
 
 // RouterDecideRequest is the input for POST /api/router/decide — the
@@ -577,6 +669,80 @@ type RouterDecideResponse struct {
 	// CacheSimilarity carries the cosine similarity of the cache hit
 	// (0 when not cached).
 	CacheSimilarity float64 `json:"cache_similarity,omitempty"`
+	// NearestSimilarity is the cosine similarity of the closest KNN
+	// corpus entry — populated by the knn classifier even when the
+	// decision fell back because the probe was out of corpus range.
+	// 0 for other classifiers.
+	NearestSimilarity float64 `json:"nearest_similarity,omitempty"`
+	// Neighbors lists the corpus entries the knn classifier retrieved,
+	// by descending similarity, including ones below the similarity
+	// gate. Empty for other classifiers.
+	Neighbors []RouterDecideNeighbor `json:"neighbors,omitempty"`
+}
+
+// RouterDecideNeighbor is one KNN corpus neighbour in a decide
+// response (mirrors router.NeighborRef; schema stays import-free of
+// the routing packages). ID is the corpus entry's content hash — the
+// first 8 bytes of the SHA-256 of its text, hex-encoded — so callers
+// that seeded the corpus can recompute text→ID locally and bucket
+// decisions by corpus region; the text itself never leaves the server.
+type RouterDecideNeighbor struct {
+	ID         string   `json:"id,omitempty"`
+	Similarity float64  `json:"similarity"`
+	Labels     []string `json:"labels,omitempty"`
+}
+
+// RouterCorpusEntry is one labelled exemplar submitted to
+// POST /api/router/{name}/corpus. The text is embedded server-side
+// with the router's knn.embedding_model; labels must be declared in
+// the router's policies.
+type RouterCorpusEntry struct {
+	Text   string   `json:"text"`
+	Labels []string `json:"labels"`
+}
+
+// RouterCorpusAddRequest is the input for POST /api/router/{name}/corpus —
+// bulk-seeds the KNN routing corpus. Corpus input is API-only by
+// design: entries may contain example user content, so they are never
+// entered through (or displayed in) the UI.
+type RouterCorpusAddRequest struct {
+	Entries []RouterCorpusEntry `json:"entries"`
+}
+
+// RouterCorpusAddResponse reports the outcome of a corpus seed call.
+type RouterCorpusAddResponse struct {
+	Router string `json:"router"`
+	// Added is how many entries were embedded, persisted, and indexed.
+	Added int `json:"added"`
+	// Skipped counts entries whose text was already in the corpus —
+	// duplicates are rejected rather than double-weighted.
+	Skipped int `json:"skipped"`
+	// Total is the corpus size after the call.
+	Total int `json:"total"`
+	// LabelCounts is the per-label exemplar count after the call.
+	LabelCounts map[string]int `json:"label_counts"`
+}
+
+// RouterCorpusStatsResponse is the inspection surface for a router's
+// KNN corpus: counts and configuration only — entry texts are never
+// returned by any endpoint.
+type RouterCorpusStatsResponse struct {
+	Router         string         `json:"router"`
+	StoreName      string         `json:"store_name"`
+	EmbeddingModel string         `json:"embedding_model"`
+	Total          int            `json:"total"`
+	LabelCounts    map[string]int `json:"label_counts"`
+	// EmbeddingModels lists the embedder fingerprints present in the
+	// persisted corpus; more than one means part of the corpus is
+	// pending re-embedding on the next load.
+	EmbeddingModels []string `json:"embedding_models,omitempty"`
+}
+
+// RouterCorpusClearResponse reports how many entries a
+// DELETE /api/router/{name}/corpus removed.
+type RouterCorpusClearResponse struct {
+	Router  string `json:"router"`
+	Cleared int    `json:"cleared"`
 }
 
 // PIIDecideRequest is the input for POST /api/pii/decide — the

@@ -42,6 +42,7 @@ export default defineConfig({
   // core/http/app.go), so both proxied and root deployments load correctly.
   base: './',
   server: {
+    host: '0.0.0.0',
     port: 3000,
     proxy: {
       '/api': backendUrl,
@@ -65,6 +66,10 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     assetsDir: 'assets',
+    // Vite inlines assets under 4 KiB as data: URLs. An AudioWorklet module
+    // loads under script-src, which does not allow data:, so the microphone
+    // worklet must stay a real file.
+    assetsInlineLimit: (file) => (file.endsWith('.worklet.js') ? false : undefined),
     // Source maps are needed only to map V8 coverage back to original sources.
     sourcemap: coverageV8,
     rollupOptions: {

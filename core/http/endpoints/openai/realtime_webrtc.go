@@ -1,11 +1,15 @@
 package openai
 
 import (
+	"encoding/json"
+	"io"
+	"mime"
 	"net/http"
 	"time"
 
 	"github.com/labstack/echo/v4"
 	"github.com/mudler/LocalAI/core/application"
+	"github.com/mudler/LocalAI/core/http/auth"
 	model "github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/xlog"
 	"github.com/pion/webrtc/v4"
@@ -27,11 +31,74 @@ type RealtimeCallResponse struct {
 	SessionID string `json:"session_id"`
 }
 
+func decodeRealtimeCallRequest(c echo.Context) (RealtimeCallRequest, bool, error) {
+	var req RealtimeCallRequest
+	mediaType := ""
+	contentType := c.Request().Header.Get(echo.HeaderContentType)
+	if contentType != "" {
+		var err error
+		mediaType, _, err = mime.ParseMediaType(contentType)
+		if err != nil {
+			return req, false, err
+		}
+	}
+
+	switch mediaType {
+	case echo.MIMEMultipartForm:
+		if err := c.Request().ParseMultipartForm(32 << 20); err != nil {
+			return req, true, err
+		}
+		req.SDP = c.FormValue("sdp")
+		var session struct {
+			Model            string `json:"model"`
+			LocalAIAssistant bool   `json:"localai_assistant,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(c.FormValue("session")), &session); err != nil {
+			return req, true, err
+		}
+		req.Model = session.Model
+		req.LocalAIAssistant = session.LocalAIAssistant
+		return req, true, nil
+	case "application/sdp":
+		sdp, err := readRealtimeSDP(c.Request().Body)
+		req.SDP = sdp
+		req.Model = c.QueryParam("model")
+		return req, true, err
+	default:
+		err := c.Bind(&req)
+		return req, false, err
+	}
+}
+
+func readRealtimeSDP(body io.Reader) (string, error) {
+	data, err := io.ReadAll(body)
+	return string(data), err
+}
+
+func writeRealtimeCallResponse(c echo.Context, plainSDPResponse bool, sdp, sessionID string) error {
+	if plainSDPResponse {
+		return c.Blob(http.StatusCreated, "application/sdp", []byte(sdp))
+	}
+
+	return c.JSON(http.StatusCreated, RealtimeCallResponse{
+		SDP:       sdp,
+		SessionID: sessionID,
+	})
+}
+
 // RealtimeCalls handles POST /v1/realtime/calls for WebRTC signaling.
 func RealtimeCalls(application *application.Application) echo.HandlerFunc {
+	se, settingEngineErr := webRTCSettingEngine(application.ApplicationConfig())
+	if settingEngineErr != nil {
+		xlog.Error("failed to configure realtime WebRTC UDP listener", "error", settingEngineErr)
+	}
+
 	return func(c echo.Context) error {
-		var req RealtimeCallRequest
-		if err := c.Bind(&req); err != nil {
+		if settingEngineErr != nil {
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": settingEngineErr.Error()})
+		}
+		req, plainSDPResponse, err := decodeRealtimeCallRequest(c)
+		if err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		}
 		if req.SDP == "" {
@@ -39,6 +106,14 @@ func RealtimeCalls(application *application.Application) echo.HandlerFunc {
 		}
 		if req.Model == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "model is required"})
+		}
+		// A client key cannot reach this route today (it is not one of the
+		// routes of client_inference). The check stays so that adding the route
+		// later cannot open every model: without the gate it refuses.
+		if auth.ClientKey(c) != nil {
+			if d := auth.CheckClientModel(c, req.Model); d != nil {
+				return auth.ClientModelDenialResponse(c, d)
+			}
 		}
 
 		// Create a MediaEngine with Opus support
@@ -48,7 +123,6 @@ func RealtimeCalls(application *application.Application) echo.HandlerFunc {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "codec registration failed"})
 		}
 
-		se := webRTCSettingEngine(application.ApplicationConfig())
 		api := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))
 
 		pc, err := api.NewPeerConnection(webrtc.Configuration{})
@@ -176,16 +250,16 @@ func RealtimeCalls(application *application.Application) echo.HandlerFunc {
 		opts := RealtimeSessionOptions{
 			LocalAIAssistant: req.LocalAIAssistant,
 			IsAdmin:          isCurrentUserAdmin(c, application),
+			VoiceViewer:      realtimeVoiceViewer(c),
+			User:             auth.GetUser(c),
+			Client:           realtimeClient(c),
 		}
 		go func() {
 			defer transport.Close()
 			runRealtimeSession(application, transport, req.Model, evaluator, opts)
 		}()
 
-		return c.JSON(http.StatusCreated, RealtimeCallResponse{
-			SDP:       localDesc.SDP,
-			SessionID: sessionID,
-		})
+		return writeRealtimeCallResponse(c, plainSDPResponse, localDesc.SDP, sessionID)
 	}
 }
 

@@ -6,15 +6,35 @@ import (
 	"time"
 
 	"github.com/mudler/LocalAI/core/services/messaging"
+	"github.com/mudler/LocalAI/core/services/workerctl"
 	"github.com/mudler/LocalAI/pkg/natsauth"
 	"github.com/mudler/xlog"
 )
 
 // DistributedConfig holds configuration for horizontal scaling mode.
-// When Enabled is true, PostgreSQL and NATS are required.
+// When Enabled is true, PostgreSQL is required. NATS is needed only while the
+// cluster runs on the NATS carrier.
 type DistributedConfig struct {
-	Enabled           bool   // --distributed / LOCALAI_DISTRIBUTED
-	InstanceID        string // --instance-id / LOCALAI_INSTANCE_ID (auto-generated UUID if empty)
+	Enabled    bool   // --distributed / LOCALAI_DISTRIBUTED
+	InstanceID string // --instance-id / LOCALAI_INSTANCE_ID (auto-generated UUID if empty)
+	// InstanceIDGenerated is set when the ID above was generated at startup. A generated
+	// ID changes on every start, so on-disk state must not be keyed by it.
+	InstanceIDGenerated bool
+	// PeerAddress is the host and port at which the other frontends dial this
+	// one, to reach a worker tunnel that this one holds. Empty means that the
+	// address is found from the route to the database. LOCALAI_PEER_ADDRESS.
+	PeerAddress string
+	// PeerTLS makes this frontend dial the other frontends over wss. They must sit
+	// behind TLS at the address that they publish. LOCALAI_PEER_TLS.
+	PeerTLS bool
+	// PeerTLSCA is a PEM file with the certificate authority that signs the
+	// certificate of the other frontends. Empty uses the system roots.
+	// LOCALAI_PEER_TLS_CA.
+	PeerTLSCA string
+	// NatsURL is the NATS server of a deployment that has one. A deployment with
+	// no URL broadcasts over PostgreSQL, and its workers hold the tunnel. The URL
+	// is copied into the cluster settings when none is stored there, and the
+	// cluster setting wins afterwards, so that every replica uses the same one.
 	NatsURL           string // --nats-url / LOCALAI_NATS_URL
 	StorageURL        string // --storage-url / LOCALAI_STORAGE_URL (S3 endpoint)
 	RegistrationToken string // --registration-token / LOCALAI_REGISTRATION_TOKEN (required token for node registration)
@@ -40,7 +60,21 @@ type DistributedConfig struct {
 	// false preserves the historical per-node staging behavior.
 	SharedModels bool // --distributed-shared-models / LOCALAI_DISTRIBUTED_SHARED_MODELS
 
-	// NATS JWT auth (optional; see pkg/natsauth and docs/features/distributed-mode.md)
+	// ChatWorkers sends the turns of the unattended chat runs (triggers, jobs,
+	// connector messages) to chat workers. With none listening a turn runs on
+	// this frontend.
+	ChatWorkers bool // --distributed-chat-workers / LOCALAI_DISTRIBUTED_CHAT_WORKERS
+	// ChatWorker makes this instance a chat worker: it runs the turns that
+	// frontends send it and starts no triggers, connectors or jobs.
+	ChatWorker bool // --chat-worker / LOCALAI_CHAT_WORKER
+	// ChatStartTimeout is the budget of a chat start that a frontend sends to a
+	// chat worker. Zero means the default (30s, nodes.DefaultChatStartTimeout).
+	ChatStartTimeout time.Duration // --chat-start-timeout / LOCALAI_CHAT_START_TIMEOUT
+	// ChatWorkerMaxTurns is, on a chat worker, the most turns it runs at once.
+	// A start beyond it is refused and its run fails. Zero: no cap.
+	ChatWorkerMaxTurns int // --chat-worker-max-turns / LOCALAI_CHAT_WORKER_MAX_TURNS
+
+	// NATS JWT auth (optional; see pkg/natsauth and docs/content/administration/distributed-mode.md)
 	NatsAccountSeed  string        // LOCALAI_NATS_ACCOUNT_SEED — account signing seed to mint per-node worker JWTs
 	NatsServiceJWT   string        // LOCALAI_NATS_SERVICE_JWT — user JWT for frontends / agent workers
 	NatsServiceSeed  string        // LOCALAI_NATS_SERVICE_SEED — signing seed paired with service JWT
@@ -57,12 +91,17 @@ type DistributedConfig struct {
 	StorageSecretKey string // --storage-secret-key / LOCALAI_STORAGE_SECRET_KEY
 
 	// Timeout configuration (all have sensible defaults — zero means use default)
-	MCPToolTimeout      time.Duration // MCP tool execution timeout (default 360s)
-	MCPDiscoveryTimeout time.Duration // MCP discovery timeout (default 60s)
-	WorkerWaitTimeout   time.Duration // Max wait for healthy worker at startup (default 5m)
-	DrainTimeout        time.Duration // Time to wait for in-flight requests during drain (default 30s)
-	HealthCheckInterval time.Duration // Health monitor check interval (default 15s)
-	StaleNodeThreshold  time.Duration // Time before a node is considered stale (default 60s)
+	MCPToolTimeout          time.Duration // MCP tool execution timeout (default 360s)
+	MCPDiscoveryTimeout     time.Duration // MCP discovery timeout (default 60s)
+	WorkerWaitTimeout       time.Duration // Max wait for healthy worker at startup (default 5m)
+	DrainTimeout            time.Duration // Deadline of a node drain before the replicas left on the node are removed (default 10m)
+	HealthCheckInterval     time.Duration // Health monitor check interval (default 15s)
+	StaleNodeThreshold      time.Duration // Time before a node is considered stale (default 5m)
+	NodeHeartbeatCheckpoint time.Duration // Minimum gap between durable heartbeat writes (default 60s, 0 = every beat)
+	// ModelConfigResyncInterval is how often a frontend compares its model
+	// configs with the shared models directory, to catch a change whose
+	// invalidation event it missed (default 30s).
+	ModelConfigResyncInterval time.Duration
 	// DisablePerModelHealthCheck turns off the health monitor's per-model
 	// gRPC probe. When enabled (the default), the monitor pings each model's
 	// gRPC address and removes stale node_models rows whose backend has
@@ -72,8 +111,6 @@ type DistributedConfig struct {
 	// model-row cleanup on MarkUnhealthy / MarkDraining).
 	DisablePerModelHealthCheck bool
 
-	MCPCIJobTimeout time.Duration // MCP CI job execution timeout (default 10m)
-
 	BackendInstallTimeout time.Duration // NATS round-trip timeout for backend.install (default 15m)
 	BackendUpgradeTimeout time.Duration // NATS round-trip timeout for backend.upgrade (default 15m)
 	// ModelLoadTimeout is the gRPC deadline for the remote LoadModel call the
@@ -82,11 +119,24 @@ type DistributedConfig struct {
 	// pipeline init, which for a multi-tens-of-GB diffusion/video checkpoint on
 	// unified memory can far exceed the 5m default.
 	ModelLoadTimeout time.Duration // gRPC deadline for remote LoadModel (default 5m)
+	// ModelLoadWait bounds how long an inference request waits for a model that
+	// is being cold-loaded before it is answered with 503 plus live progress. A
+	// held HTTP request cannot survive real infrastructure — an ingress or LB
+	// idle timeout kills a 20-minute request regardless of what LocalAI does —
+	// so the wait is bounded by default.
+	//
+	// Zero means unset (DefaultModelLoadWait applies); ModelLoadWaitUnbounded
+	// records the operator asking for unbounded waiting with
+	// LOCALAI_MODEL_LOAD_WAIT=0.
+	ModelLoadWait time.Duration
+	// ModelLoadStall is how long a running cold load of a model may make no
+	// progress before a request starts a load of the same model on another
+	// matching node instead of waiting for it. Zero means unset
+	// (DefaultModelLoadStall applies); ModelLoadStallNever records
+	// LOCALAI_MODEL_LOAD_STALL=0.
+	ModelLoadStall time.Duration
 
 	MaxUploadSize int64 // Maximum upload body size in bytes (default 50 GB)
-
-	AgentWorkerConcurrency int `yaml:"agent_worker_concurrency" json:"agent_worker_concurrency" env:"LOCALAI_AGENT_WORKER_CONCURRENCY"`
-	JobWorkerConcurrency   int `yaml:"job_worker_concurrency" json:"job_worker_concurrency" env:"LOCALAI_JOB_WORKER_CONCURRENCY"`
 
 	// DiskHeadroomDisabled turns off the scheduler's free-disk admission check,
 	// restoring the pre-#11054 behaviour where node selection ignores whether a
@@ -128,9 +178,9 @@ func (c DistributedConfig) Validate() error {
 	if !c.Enabled {
 		return nil
 	}
-	if c.NatsURL == "" {
-		return fmt.Errorf("distributed mode requires --nats-url / LOCALAI_NATS_URL")
-	}
+	// No NATS URL is required. The carrier is a setting of the cluster in the
+	// database: a new deployment with only PostgreSQL runs on the tunnel, and a
+	// deployment with a NATS URL stays on NATS.
 	// S3 credentials must be paired
 	if (c.StorageAccessKey != "" && c.StorageSecretKey == "") ||
 		(c.StorageAccessKey == "" && c.StorageSecretKey != "") {
@@ -152,23 +202,34 @@ func (c DistributedConfig) Validate() error {
 	if err := c.NatsTLSFiles().Validate(); err != nil {
 		return err
 	}
-	c.NatsAuthConfig().WarnIfInsecure(true)
+	// A deployment with no NATS URL runs on the tunnel and has no NATS bus to warn
+	// about. The warning comes back when a URL is configured.
+	if c.NatsURL != "" {
+		c.NatsAuthConfig().WarnIfInsecure(true)
+	}
 	// Check for negative durations
 	for name, d := range map[string]time.Duration{
-		FlagMCPToolTimeout:        c.MCPToolTimeout,
-		FlagMCPDiscoveryTimeout:   c.MCPDiscoveryTimeout,
-		FlagWorkerWaitTimeout:     c.WorkerWaitTimeout,
-		FlagDrainTimeout:          c.DrainTimeout,
-		FlagHealthCheckInterval:   c.HealthCheckInterval,
-		FlagStaleNodeThreshold:    c.StaleNodeThreshold,
-		FlagMCPCIJobTimeout:       c.MCPCIJobTimeout,
-		FlagBackendInstallTimeout: c.BackendInstallTimeout,
-		FlagBackendUpgradeTimeout: c.BackendUpgradeTimeout,
-		FlagModelLoadTimeout:      c.ModelLoadTimeout,
+		FlagMCPToolTimeout:          c.MCPToolTimeout,
+		FlagMCPDiscoveryTimeout:     c.MCPDiscoveryTimeout,
+		FlagWorkerWaitTimeout:       c.WorkerWaitTimeout,
+		FlagDrainTimeout:            c.DrainTimeout,
+		FlagHealthCheckInterval:     c.HealthCheckInterval,
+		FlagStaleNodeThreshold:      c.StaleNodeThreshold,
+		FlagNodeHeartbeatCheckpoint: c.NodeHeartbeatCheckpoint,
+		FlagBackendInstallTimeout:   c.BackendInstallTimeout,
+		FlagBackendUpgradeTimeout:   c.BackendUpgradeTimeout,
+		FlagModelLoadTimeout:        c.ModelLoadTimeout,
+		FlagChatStartTimeout:        c.ChatStartTimeout,
 	} {
 		if d < 0 {
 			return fmt.Errorf("%s must not be negative", name)
 		}
+	}
+	if c.ChatWorkerMaxTurns < 0 {
+		return fmt.Errorf("%s must not be negative", FlagChatWorkerMaxTurns)
+	}
+	if c.ModelConfigResyncInterval < 0 {
+		return fmt.Errorf("%s must not be negative", FlagModelConfigResyncInterval)
 	}
 	return nil
 }
@@ -185,10 +246,34 @@ func WithDistributedInstanceID(id string) AppOption {
 	}
 }
 
+// WithDistributedPeerAddress sets the address at which other frontends dial this
+// one.
+func WithDistributedPeerAddress(addr string) AppOption {
+	return func(o *ApplicationConfig) {
+		o.Distributed.PeerAddress = addr
+	}
+}
+
+// WithDistributedPeerTLS makes this frontend dial its peers over wss, trusting
+// the CA in caFile, or the system roots when caFile is empty.
+func WithDistributedPeerTLS(caFile string) AppOption {
+	return func(o *ApplicationConfig) {
+		o.Distributed.PeerTLS = true
+		o.Distributed.PeerTLSCA = caFile
+	}
+}
+
 func WithNatsURL(url string) AppOption {
 	return func(o *ApplicationConfig) {
 		o.Distributed.NatsURL = url
 	}
+}
+
+// WorkerAuthToken is the bearer token between the frontends and the workers for
+// the data plane. It is derived from the registration token, and empty when
+// there is none.
+func (c DistributedConfig) WorkerAuthToken() string {
+	return workerctl.WorkerAuthToken(c.RegistrationToken)
 }
 
 func WithRegistrationToken(token string) AppOption {
@@ -315,6 +400,66 @@ func WithModelLoadTimeout(d time.Duration) AppOption {
 	}
 }
 
+// WithModelLoadWait sets how long a request waits for a cold-loading model. A
+// zero d records the operator asking for unbounded waiting: "set the knob to
+// zero" cannot sensibly mean "use the default".
+func WithModelLoadWait(d time.Duration) AppOption {
+	return func(o *ApplicationConfig) {
+		if d == 0 {
+			d = ModelLoadWaitUnbounded
+		}
+		o.Distributed.ModelLoadWait = d
+	}
+}
+
+// WithModelLoadStall sets how long a running load may make no progress before
+// a request starts another load of the model on another node. A zero d means
+// never.
+func WithModelLoadStall(d time.Duration) AppOption {
+	return func(o *ApplicationConfig) {
+		if d == 0 {
+			d = ModelLoadStallNever
+		}
+		o.Distributed.ModelLoadStall = d
+	}
+}
+
+// WithModelConfigResyncInterval sets how often a frontend resyncs its model
+// configs from the shared models directory. Zero means the default.
+func WithModelConfigResyncInterval(d time.Duration) AppOption {
+	return func(o *ApplicationConfig) {
+		o.Distributed.ModelConfigResyncInterval = d
+	}
+}
+
+// WithStaleNodeThreshold sets how long a node may go without a durable
+// heartbeat before the health monitor marks it offline. It has to be raised
+// alongside WithNodeHeartbeatCheckpoint: a checkpoint interval wider than this
+// threshold makes every healthy node look dead the moment its beats start
+// being suppressed.
+func WithStaleNodeThreshold(d time.Duration) AppOption {
+	return func(o *ApplicationConfig) {
+		o.Distributed.StaleNodeThreshold = d
+	}
+}
+
+// WithDrainTimeout sets the default deadline of a node drain.
+func WithDrainTimeout(d time.Duration) AppOption {
+	return func(o *ApplicationConfig) {
+		o.Distributed.DrainTimeout = d
+	}
+}
+
+// WithNodeHeartbeatCheckpoint bounds durable heartbeat writes. A zero d is
+// deliberately not special-cased into "unbounded": NodeHeartbeatCheckpointOrDefault
+// reads zero as unset, and an operator who wants a write per beat sets a value
+// below the worker's heartbeat interval instead.
+func WithNodeHeartbeatCheckpoint(d time.Duration) AppOption {
+	return func(o *ApplicationConfig) {
+		o.Distributed.NodeHeartbeatCheckpoint = d
+	}
+}
+
 var EnableAutoApproveNodes = func(o *ApplicationConfig) {
 	o.Distributed.AutoApproveNodes = true
 }
@@ -324,6 +469,37 @@ var EnableAutoApproveNodes = func(o *ApplicationConfig) {
 // workers (see DistributedConfig.SharedModels).
 var EnableDistributedSharedModels = func(o *ApplicationConfig) {
 	o.Distributed.SharedModels = true
+}
+
+// EnableDistributedChatWorkers sends unattended chat turns to chat workers
+// (see DistributedConfig.ChatWorkers).
+var EnableDistributedChatWorkers = func(o *ApplicationConfig) {
+	o.Distributed.ChatWorkers = true
+}
+
+// WithChatStartTimeout sets the budget of a chat start sent to a chat worker
+// (see DistributedConfig.ChatStartTimeout). Zero keeps the default.
+func WithChatStartTimeout(d time.Duration) AppOption {
+	return func(o *ApplicationConfig) {
+		o.Distributed.ChatStartTimeout = d
+	}
+}
+
+// DefaultChatWorkerMaxTurns is the default of --chat-worker-max-turns.
+const DefaultChatWorkerMaxTurns = 32
+
+// WithChatWorkerMaxTurns sets the most turns a chat worker runs at once (see
+// DistributedConfig.ChatWorkerMaxTurns). Zero means no cap.
+func WithChatWorkerMaxTurns(n int) AppOption {
+	return func(o *ApplicationConfig) {
+		o.Distributed.ChatWorkerMaxTurns = n
+	}
+}
+
+// EnableChatWorker makes this instance a chat worker (see
+// DistributedConfig.ChatWorker).
+var EnableChatWorker = func(o *ApplicationConfig) {
+	o.Distributed.ChatWorker = true
 }
 
 // DisableDiskHeadroomCheck turns off the scheduler's free-disk admission
@@ -369,35 +545,73 @@ func WithModelSchedulingConfigPath(path string) AppOption {
 // them as constants prevents the string from drifting from the actual
 // flag a future rename would produce.
 const (
-	FlagMCPToolTimeout        = "mcp-tool-timeout"
-	FlagMCPDiscoveryTimeout   = "mcp-discovery-timeout"
-	FlagWorkerWaitTimeout     = "worker-wait-timeout"
-	FlagDrainTimeout          = "drain-timeout"
-	FlagHealthCheckInterval   = "health-check-interval"
-	FlagStaleNodeThreshold    = "stale-node-threshold"
-	FlagMCPCIJobTimeout       = "mcp-ci-job-timeout"
-	FlagBackendInstallTimeout = "backend-install-timeout"
-	FlagBackendUpgradeTimeout = "backend-upgrade-timeout"
-	FlagModelLoadTimeout      = "model-load-timeout"
+	FlagMCPToolTimeout          = "mcp-tool-timeout"
+	FlagMCPDiscoveryTimeout     = "mcp-discovery-timeout"
+	FlagWorkerWaitTimeout       = "worker-wait-timeout"
+	FlagDrainTimeout            = "drain-timeout"
+	FlagHealthCheckInterval     = "health-check-interval"
+	FlagStaleNodeThreshold      = "stale-node-threshold"
+	FlagNodeHeartbeatCheckpoint = "node-heartbeat-checkpoint"
+	FlagBackendInstallTimeout   = "backend-install-timeout"
+	FlagBackendUpgradeTimeout   = "backend-upgrade-timeout"
+	FlagModelLoadTimeout        = "model-load-timeout"
+	FlagModelLoadWait           = "model-load-wait"
+	FlagChatStartTimeout        = "chat-start-timeout"
+	FlagChatWorkerMaxTurns      = "chat-worker-max-turns"
 	// FlagDiskHeadroomCheck names the disk-headroom toggle. It is quoted in
 	// the warning the check emits while disabled, so the operator reading a
 	// log line knows exactly which knob produced it.
 	FlagDiskHeadroomCheck = "distributed-disk-headroom-check"
 )
 
+// FlagModelConfigResyncInterval names the model config resync interval.
+const FlagModelConfigResyncInterval = "model-config-resync-interval"
+
+// DefaultModelConfigResyncInterval bounds how long a frontend that missed a
+// models invalidation serves an old model config. It matches the tick of the
+// replica reconciler, which acts on those configs.
+const DefaultModelConfigResyncInterval = 30 * time.Second
+
 // Defaults for distributed timeouts.
 const (
-	DefaultMCPToolTimeout        = 360 * time.Second
-	DefaultMCPDiscoveryTimeout   = 60 * time.Second
-	DefaultWorkerWaitTimeout     = 5 * time.Minute
-	DefaultDrainTimeout          = 30 * time.Second
-	DefaultHealthCheckInterval   = 15 * time.Second
-	DefaultStaleNodeThreshold    = 60 * time.Second
-	DefaultMCPCIJobTimeout       = 10 * time.Minute
-	DefaultBackendInstallTimeout = 15 * time.Minute
-	DefaultBackendUpgradeTimeout = 15 * time.Minute
-	DefaultModelLoadTimeout      = 5 * time.Minute
+	DefaultMCPToolTimeout      = 360 * time.Second
+	DefaultMCPDiscoveryTimeout = 60 * time.Second
+	DefaultWorkerWaitTimeout   = 5 * time.Minute
+	// DefaultDrainTimeout is the deadline of a node drain. It matches
+	// nodes.DefaultDrainTimeout.
+	DefaultDrainTimeout        = 10 * time.Minute
+	DefaultHealthCheckInterval = 15 * time.Second
+	// A beat that only refreshes the timestamp is now dropped until the
+	// checkpoint interval elapses, so the persisted column is up to one
+	// interval stale by design. The threshold covers that plus jitter.
+	// A genuinely dead node is still caught sooner by the per-model gRPC
+	// health check and by request-time failure, neither of which reads this.
+	DefaultStaleNodeThreshold      = 5 * time.Minute
+	DefaultNodeHeartbeatCheckpoint = 60 * time.Second
+	DefaultBackendInstallTimeout   = 15 * time.Minute
+	DefaultBackendUpgradeTimeout   = 15 * time.Minute
+	DefaultModelLoadTimeout        = 5 * time.Minute
+	// DefaultModelLoadWait is how long a request waits for a cold-loading model
+	// before it is answered with 503 and live progress. Chosen to sit under the
+	// idle timeout of typical ingress/LB defaults, so the answer comes from
+	// LocalAI (with progress the client can act on) rather than from a proxy
+	// dropping the connection.
+	DefaultModelLoadWait = 60 * time.Second
+	// DefaultModelLoadStall is how long a running load may sit without
+	// progress before requests start a load on another node. A checkpoint
+	// load reports no progress while the backend reads its weights, so this
+	// is well above the time of a healthy phase change.
+	DefaultModelLoadStall = 5 * time.Minute
 )
+
+// ModelLoadStallNever records LOCALAI_MODEL_LOAD_STALL=0: requests never start
+// a second load because the first one stalls.
+const ModelLoadStallNever = -1 * time.Second
+
+// ModelLoadWaitUnbounded records LOCALAI_MODEL_LOAD_WAIT=0 — "wait as long as
+// it takes" — which a plain zero cannot express, since zero also means "unset,
+// use the default". Only deployments with no proxy in front should use it.
+const ModelLoadWaitUnbounded = -1 * time.Second
 
 // DefaultMaxUploadSize is the default maximum upload body size (50 GB).
 const DefaultMaxUploadSize int64 = 50 << 30
@@ -470,7 +684,7 @@ func (c DistributedConfig) WorkerWaitTimeoutOrDefault() time.Duration {
 	return cmp.Or(c.WorkerWaitTimeout, DefaultWorkerWaitTimeout)
 }
 
-// DrainTimeoutOrDefault returns the configured timeout or the default.
+// DrainTimeoutOrDefault returns the configured drain deadline or the default.
 func (c DistributedConfig) DrainTimeoutOrDefault() time.Duration {
 	return cmp.Or(c.DrainTimeout, DefaultDrainTimeout)
 }
@@ -480,14 +694,23 @@ func (c DistributedConfig) HealthCheckIntervalOrDefault() time.Duration {
 	return cmp.Or(c.HealthCheckInterval, DefaultHealthCheckInterval)
 }
 
+// ModelConfigResyncIntervalOrDefault returns the configured interval or the
+// default.
+func (c DistributedConfig) ModelConfigResyncIntervalOrDefault() time.Duration {
+	return cmp.Or(c.ModelConfigResyncInterval, DefaultModelConfigResyncInterval)
+}
+
 // StaleNodeThresholdOrDefault returns the configured threshold or the default.
 func (c DistributedConfig) StaleNodeThresholdOrDefault() time.Duration {
 	return cmp.Or(c.StaleNodeThreshold, DefaultStaleNodeThreshold)
 }
 
-// MCPCIJobTimeoutOrDefault returns the configured MCP CI job timeout or the default.
-func (c DistributedConfig) MCPCIJobTimeoutOrDefault() time.Duration {
-	return cmp.Or(c.MCPCIJobTimeout, DefaultMCPCIJobTimeout)
+// NodeHeartbeatCheckpointOrDefault returns the configured interval or the
+// default. A configured zero is indistinguishable from unset here, which is
+// intentional: cmp.Or falls back to the default, and an operator who wants a
+// write per beat sets a value below the heartbeat interval instead.
+func (c DistributedConfig) NodeHeartbeatCheckpointOrDefault() time.Duration {
+	return cmp.Or(c.NodeHeartbeatCheckpoint, DefaultNodeHeartbeatCheckpoint)
 }
 
 // MaxUploadSizeOrDefault returns the configured max upload size or the default.

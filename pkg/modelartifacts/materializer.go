@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,6 +52,12 @@ const (
 	// the backend download the same repo in-band.
 	DefaultLockWait = 30 * time.Minute
 
+	// DefaultDownloadConcurrency keeps materialization sequential unless an
+	// operator opts in. Parallel transfers help a repo of many small shards on a
+	// fast link, but they multiply memory and disk pressure on the shared models
+	// volume, so the safe default is the behaviour this package already had.
+	DefaultDownloadConcurrency = 1
+
 	initialLockRetryInterval = 100 * time.Millisecond
 	maxLockRetryInterval     = 5 * time.Second
 )
@@ -65,6 +72,9 @@ type Manager struct {
 	// the process run that created it, and outliving that run is precisely what
 	// it must not do.
 	writerID string
+	// downloadConcurrency bounds how many of a snapshot's files transfer at
+	// once. One means the sequential behaviour this package shipped with.
+	downloadConcurrency atomic.Int64
 }
 
 type ManagerOption func(*Manager)
@@ -100,6 +110,25 @@ func WithLockWait(wait time.Duration) ManagerOption {
 	}
 }
 
+// WithDownloadConcurrency bounds how many of a snapshot's files are fetched at
+// once. Values below one mean sequential, which is the default: a shared models
+// volume is often the bottleneck rather than the network, so raising this is a
+// deployment decision rather than something to assume.
+func WithDownloadConcurrency(concurrency int) ManagerOption {
+	return func(manager *Manager) {
+		manager.SetDownloadConcurrency(concurrency)
+	}
+}
+
+// SetDownloadConcurrency updates the limit used by future file download
+// batches. Values below one select the safe sequential default.
+func (m *Manager) SetDownloadConcurrency(concurrency int) {
+	if concurrency < 1 {
+		concurrency = DefaultDownloadConcurrency
+	}
+	m.downloadConcurrency.Store(int64(concurrency))
+}
+
 func NewManager(resolver SnapshotResolver, options ...ManagerOption) *Manager {
 	manager := &Manager{
 		resolver:  resolver,
@@ -107,6 +136,7 @@ func NewManager(resolver SnapshotResolver, options ...ManagerOption) *Manager {
 		lockWait:  DefaultLockWait,
 		writerID:  newWriterID(),
 	}
+	manager.SetDownloadConcurrency(DefaultDownloadConcurrency)
 	for _, option := range options {
 		option(manager)
 	}
@@ -376,10 +406,17 @@ func (m *Manager) materializeLocked(ctx context.Context, modelsPath string, spec
 	// read this manifest, and getting its order or contents wrong would make a
 	// corrupt tree look valid.
 	manifest := Manifest{Version: ManifestVersion, Artifact: spec, Files: make([]ManifestFile, len(snapshot.Files))}
-	completedBytes := int64(0)
+	// completedBytes is atomic because WithDownloadConcurrency lets several
+	// AfterDownload hooks add to it while other files' progress callbacks read
+	// it. Each hook still writes its own manifest.Files slot, so the manifest
+	// stays in snapshot order no matter which file finishes first.
+	completedBytes := new(atomic.Int64)
 	skippedFiles := 0
 	skippedBytes := int64(0)
 	tasks := make([]downloader.FileTask, 0, len(snapshot.Files))
+	// Sibling manifests are read once, before the staging loop, so the
+	// per-file reuse lookups below never re-read or re-parse them.
+	siblings := loadSiblingCandidates(modelsPath, spec, layout)
 	for index, file := range snapshot.Files {
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
@@ -398,7 +435,22 @@ func (m *Manager) materializeLocked(ctx context.Context, modelsPath string, spec
 		snapshotAbs := filepath.Join(layout.Partial, filepath.FromSlash(snapshotRel))
 		if entry, ok := reuseMaterializedFile(snapshotAbs, file); ok {
 			manifest.Files[taskIndex] = entry
-			completedBytes += file.Size
+			completedBytes.Add(file.Size)
+			skippedFiles++
+			skippedBytes += file.Size
+			continue
+		}
+		// Before reaching for the network, consult committed sibling trees for the
+		// same Source (type+endpoint+repo+revision). A narrower allow_patterns
+		// request gets a different CacheKey, so committedResult misses even though a
+		// broader sibling already holds this exact file; reusing it avoids a
+		// redundant re-download of tens of gigabytes. The match is re-verified
+		// through verifyDownloadedFile (full SHA-256), never size-only, and a broader
+		// request can never inherit a narrower sibling's gaps because each file is
+		// matched individually against the sibling's manifest.
+		if entry, ok := reuseFromCommittedSibling(siblings, file, layout, root); ok {
+			manifest.Files[taskIndex] = entry
+			completedBytes.Add(file.Size)
 			skippedFiles++
 			skippedBytes += file.Size
 			continue
@@ -419,7 +471,7 @@ func (m *Manager) materializeLocked(ctx context.Context, modelsPath string, spec
 						Phase:          PhaseDownloading,
 						Artifact:       spec.Name,
 						File:           file.Path,
-						CurrentBytes:   completedBytes + event.Written,
+						CurrentBytes:   completedBytes.Load() + event.Written,
 						TotalBytes:     totalBytes,
 						CompletedFiles: taskIndex,
 						TotalFiles:     len(snapshot.Files),
@@ -431,7 +483,7 @@ func (m *Manager) materializeLocked(ctx context.Context, modelsPath string, spec
 					Phase:          PhaseVerifying,
 					Artifact:       spec.Name,
 					File:           file.Path,
-					CurrentBytes:   completedBytes + file.Size,
+					CurrentBytes:   completedBytes.Load() + file.Size,
 					TotalBytes:     totalBytes,
 					CompletedFiles: taskIndex,
 					TotalFiles:     len(snapshot.Files),
@@ -454,7 +506,7 @@ func (m *Manager) materializeLocked(ctx context.Context, modelsPath string, spec
 					return err
 				}
 				manifest.Files[taskIndex] = entry
-				completedBytes += file.Size
+				completedBytes.Add(file.Size)
 				return nil
 			},
 		}
@@ -471,7 +523,7 @@ func (m *Manager) materializeLocked(ctx context.Context, modelsPath string, spec
 			"remaining_files", len(tasks),
 			"total_files", len(snapshot.Files))
 	}
-	if err := downloader.DownloadFilesWithContext(ctx, tasks, nil); err != nil {
+	if err := downloader.DownloadFilesWithConcurrency(ctx, tasks, nil, int(m.downloadConcurrency.Load())); err != nil {
 		return Result{}, err
 	}
 	if err := root.RemoveAll(".downloads"); err != nil {
@@ -552,6 +604,129 @@ func reuseMaterializedFile(fileName string, source hfapi.SnapshotFile) (Manifest
 		return ManifestFile{}, false
 	}
 	return entry, true
+}
+
+// siblingCandidate is one committed sibling artifact tree that shares this
+// request's Source (type+endpoint+repo+revision), with its manifest files
+// indexed by path.
+type siblingCandidate struct {
+	final       string
+	filesByPath map[string][]ManifestFile
+}
+
+// loadSiblingCandidates reads the committed sibling manifest set once, before
+// the staging loop. Doing it per file instead would re-read and re-parse every
+// sibling manifest for every file — 20 committed siblings and a 300-file
+// snapshot means 6000 manifest reads before the first byte is fetched.
+//
+// The current artifact's own committed tree is excluded: it is either absent
+// (the reason materializeLocked is running) or already handled by
+// committedResult's exact-key fast path.
+func loadSiblingCandidates(modelsPath string, spec Spec, layout Layout) []siblingCandidate {
+	if spec.Resolved == nil || layout.Final == "" {
+		return nil
+	}
+	siblingsRoot := filepath.Join(modelsPath, ".artifacts", "huggingface")
+	entries, err := os.ReadDir(siblingsRoot)
+	if err != nil {
+		return nil
+	}
+	var candidates []siblingCandidate
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		siblingFinal := filepath.Join(siblingsRoot, entry.Name())
+		if siblingFinal == layout.Final {
+			continue
+		}
+		siblingManifest, err := ReadManifest(filepath.Join(siblingFinal, "manifest.json"))
+		if err != nil {
+			continue
+		}
+		siblingArtifact := siblingManifest.Artifact
+		if siblingArtifact.Resolved == nil ||
+			siblingArtifact.Source.Type != spec.Source.Type ||
+			siblingArtifact.Resolved.Endpoint != spec.Resolved.Endpoint ||
+			siblingArtifact.Source.Repo != spec.Source.Repo ||
+			siblingArtifact.Resolved.Revision != spec.Resolved.Revision {
+			continue
+		}
+		byPath := make(map[string][]ManifestFile, len(siblingManifest.Files))
+		for _, f := range siblingManifest.Files {
+			byPath[f.Path] = append(byPath[f.Path], f)
+		}
+		candidates = append(candidates, siblingCandidate{final: siblingFinal, filesByPath: byPath})
+	}
+	return candidates
+}
+
+// reuseFromCommittedSibling looks for a file already committed under a sibling
+// artifact tree — same Source (type+endpoint+repo+revision), different
+// allow/ignore patterns — and stages it for this writer instead of fetching.
+// A narrower allow_patterns request gets a different CacheKey (path.go:62), so
+// committedResult misses and materializeLocked would otherwise re-download
+// files an already-committed broader sibling already holds.
+//
+// The match is never size-only: the sibling file is re-hashed through the
+// shared verifyDownloadedFile against the current request's SnapshotFile (its
+// LFS or git blob OID), so the staged entry is byte-for-byte identical to a
+// fresh download. A broader request can never stand in for files a narrower
+// sibling lacks, because each requested file is matched individually against
+// the sibling's manifest file set. Hard-link keeps the shared models volume
+// disk-neutral; a byte copy is the fallback only for EXDEV, the one case the
+// kernel cannot hard-link.
+func reuseFromCommittedSibling(candidates []siblingCandidate, file hfapi.SnapshotFile, layout Layout, root *os.Root) (ManifestFile, bool) {
+	snapshotRel := path.Join("snapshot", file.Path)
+	snapshotAbs := filepath.Join(layout.Partial, filepath.FromSlash(snapshotRel))
+	for _, sibling := range candidates {
+		for _, siblingFile := range sibling.filesByPath[file.Path] {
+			if siblingFile.Size != file.Size {
+				continue
+			}
+			siblingPath := filepath.Join(sibling.final, "snapshot", filepath.FromSlash(file.Path))
+			verified, err := verifyDownloadedFile(siblingPath, file)
+			if err != nil {
+				continue
+			}
+			if err := root.MkdirAll(path.Dir(snapshotRel), 0o750); err != nil {
+				return ManifestFile{}, false
+			}
+			_ = root.Remove(snapshotRel)
+			if err := linkOrCopy(siblingPath, snapshotAbs); err != nil {
+				return ManifestFile{}, false
+			}
+			return verified, true
+		}
+	}
+	return ManifestFile{}, false
+}
+
+// linkOrCopy hard-links src to dst, falling back to a byte-for-byte copy only
+// when the kernel refuses a hard link across filesystems (EXDEV). Hard-linking
+// keeps the shared models volume neutral — a narrowed request does not double
+// the storage of a broad sibling's files.
+func linkOrCopy(src, dst string) error {
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	} else if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
 }
 
 func verifyDownloadedFile(fileName string, source hfapi.SnapshotFile) (ManifestFile, error) {

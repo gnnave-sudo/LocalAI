@@ -35,12 +35,57 @@ var _ = Describe("Model capabilities derivation", func() {
 			Expect(cfg.VisionSupported()).To(BeTrue())
 		})
 
+		It("is false for a TTS model whose mmproj is a speaker encoder", func() {
+			// Qwen3-TTS on llama-cpp ships an mmproj that holds the speaker
+			// encoder and code predictor, not a vision tower.
+			cfg := &ModelConfig{KnownUsecases: usecaseBits(FLAG_TTS), Backend: "llama-cpp"}
+			cfg.MMProj = "mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf"
+			Expect(cfg.VisionSupported()).To(BeFalse())
+		})
+
+		It("is false for a TTS model whose backend reported a media marker", func() {
+			// llama.cpp builds an mtmd context for the speaker-encoder projector
+			// and reports its marker on the first chat probe, which would
+			// otherwise resurrect vision after the model has been used once.
+			cfg := &ModelConfig{KnownUsecases: usecaseBits(FLAG_TTS), Backend: "llama-cpp"}
+			cfg.MMProj = "mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf"
+			cfg.MediaMarker = "<__media__>"
+			Expect(cfg.VisionSupported()).To(BeFalse())
+		})
+
+		It("is still true for a TTS model that also declares vision", func() {
+			// An omni model can legitimately be both. The explicit bit wins.
+			cfg := &ModelConfig{KnownUsecases: usecaseBits(FLAG_TTS | FLAG_VISION), Backend: "llama-cpp"}
+			cfg.MMProj = "mmproj.gguf"
+			Expect(cfg.VisionSupported()).To(BeTrue())
+		})
+
 		It("does not fall for the GuessUsecases FLAG_VISION false positive", func() {
 			// A chat model with a chat template would make HasUsecases(FLAG_VISION)
 			// return true via the guess heuristic; VisionSupported must not.
 			cfg := &ModelConfig{Backend: "llama.cpp"}
 			cfg.TemplateConfig.Chat = "{{.Input}}"
 			Expect(cfg.VisionSupported()).To(BeFalse())
+		})
+
+		It("survives the loader re-syncing known_usecases from the rewritten list", func() {
+			// syncKnownUsecasesFromString rewrites KnownUsecaseStrings from
+			// HasUsecases, and the loader calls it more than once per file. If a
+			// guessed "vision" leaks into that list, the next pass parses it back
+			// into KnownUsecases as an explicit bit and the mmproj exemption above
+			// is bypassed. Reproduces the gallery entry qwen3-tts-llamacpp-q4.
+			cfg := &ModelConfig{Backend: "llama-cpp"}
+			cfg.KnownUsecaseStrings = []string{"tts"}
+			cfg.MMProj = "qwen3-tts-llamacpp-q4/mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf"
+			cfg.TemplateConfig.UseTokenizerTemplate = true
+
+			cfg.syncKnownUsecasesFromString()
+			cfg.syncKnownUsecasesFromString()
+
+			Expect(cfg.KnownUsecaseStrings).NotTo(ContainElement("FLAG_VISION"))
+			Expect(cfg.VisionSupported()).To(BeFalse())
+			Expect(cfg.Capabilities()).NotTo(ContainElement(UsecaseVision))
+			Expect(cfg.InputModalities()).NotTo(ContainElement(ModalityImage))
 		})
 	})
 
@@ -100,6 +145,21 @@ var _ = Describe("Model capabilities derivation", func() {
 			Expect(cfg.OutputModalities()).To(Equal([]string{"text"}))
 		})
 
+		It("serves speaker recognition on parakeet-cpp only when the model declares it", func() {
+			declared := &ModelConfig{KnownUsecases: usecaseBits(FLAG_TRANSCRIPT | FLAG_SPEAKER_RECOGNITION), Backend: "parakeet-cpp"}
+			Expect(declared.HasUsecases(FLAG_SPEAKER_RECOGNITION)).To(BeTrue())
+			Expect(declared.Capabilities()).To(ContainElements(UsecaseTranscript, UsecaseSpeakerRecognition))
+
+			// Most parakeet models have no speaker encoder, so nothing is guessed.
+			plain := &ModelConfig{Backend: "parakeet-cpp"}
+			Expect(plain.HasUsecases(FLAG_SPEAKER_RECOGNITION)).To(BeFalse())
+
+			info := BackendCapabilities["parakeet-cpp"]
+			Expect(info.GRPCMethods).To(ContainElements(MethodVoiceEmbed, MethodVoiceVerify))
+			Expect(info.PossibleUsecases).To(ContainElement(UsecaseSpeakerRecognition))
+			Expect(info.DefaultUsecases).ToNot(ContainElement(UsecaseSpeakerRecognition))
+		})
+
 		It("an image-generation model reads text and writes an image", func() {
 			// stablediffusion-ggml is image-only; plain "stablediffusion" is also
 			// in GuessUsecases' video-backend list, so it would report video too.
@@ -145,5 +205,19 @@ var _ = Describe("Model capabilities derivation", func() {
 			Expect(cfg.InputModalities()).To(Equal([]string{"text"}))
 			Expect(cfg.OutputModalities()).To(Equal([]string{"audio"}))
 		})
+	})
+})
+
+var _ = Describe("Upscale capabilities", func() {
+	It("keeps dedicated upscalers image-only without guessing generation", func() {
+		for _, backend := range []string{"stablediffusion-ggml", "llama-cpp", ""} {
+			cfg := &ModelConfig{Backend: backend, KnownUsecases: GetUsecasesFromYAML([]string{"upscale"})}
+			Expect(cfg.Capabilities()).To(Equal([]string{UsecaseUpscale}))
+			Expect(cfg.InputModalities()).To(Equal([]string{ModalityImage}))
+			Expect(cfg.OutputModalities()).To(Equal([]string{ModalityImage}))
+			Expect(cfg.HasUsecases(FLAG_IMAGE)).To(BeFalse())
+			Expect((&ModelConfig{Backend: backend}).HasUsecases(FLAG_UPSCALE)).To(BeFalse())
+		}
+		Expect(*GetUsecasesFromYAML([]string{"FLAG_UPSCALE"})).To(Equal(FLAG_UPSCALE))
 	})
 })

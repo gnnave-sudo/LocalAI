@@ -1,6 +1,9 @@
 package meta
 
-import "github.com/mudler/LocalAI/core/services/routing/piipattern"
+import (
+	"github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/core/services/routing/piipattern"
+)
 
 // builtinPatternOptions turns the piipattern built-in catalogue into select
 // options for the editor's built-in-patterns checklist, keeping the catalogue
@@ -89,6 +92,13 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Component:   "json-editor",
 			Advanced:    true,
 			Order:       9,
+		},
+		"env": {
+			Section:     "general",
+			Label:       "Environment Variables",
+			Description: "Environment variables to be applied to the backend process",
+			Component:   "map-editor",
+			Order:       10,
 		},
 
 		// --- LLM ---
@@ -182,6 +192,64 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Advanced: true,
 			Order:    22,
 		},
+		"compression.enabled": {
+			Section:     "llm",
+			Label:       "Context Compression",
+			Description: "Enable compression of chat history before it reaches the model context limit",
+			Component:   "checkbox",
+			Advanced:    true,
+			Order:       24,
+		},
+		"compression.trigger_at_ratio": {
+			Section:     "llm",
+			Label:       "Compression Trigger Ratio",
+			Description: "Fraction of the model context window that starts compression",
+			Component:   "slider",
+			Min:         f64(0),
+			Max:         f64(1),
+			Step:        f64(0.05),
+			Advanced:    true,
+			Order:       25,
+		},
+		"compression.keep_tail_tokens": {
+			Section:     "llm",
+			Label:       "Compression Tail Tokens",
+			Description: "Number of newest conversation tokens to keep outside the summary",
+			Component:   "number",
+			Min:         f64(0),
+			Advanced:    true,
+			Order:       26,
+		},
+		"compression.max_summary_tokens": {
+			Section:     "llm",
+			Label:       "Maximum Summary Tokens",
+			Description: "Maximum number of tokens produced by context compression",
+			Component:   "number",
+			Min:         f64(0),
+			Advanced:    true,
+			Order:       27,
+		},
+		"compression.compressor_model": {
+			Section:              "llm",
+			Label:                "Compressor Model",
+			Description:          "Chat model used to summarize context; empty uses this model",
+			Component:            "model-select",
+			AutocompleteProvider: ProviderModelsChat,
+			Advanced:             true,
+			Order:                28,
+		},
+		"compression.on_post_compression_overflow": {
+			Section:     "llm",
+			Label:       "Post-compression Overflow",
+			Description: "Action to take when compressed context still exceeds the context limit",
+			Component:   "select",
+			Options: []FieldOption{
+				{Value: "drop_oldest_summary", Label: "Drop Oldest Summary"},
+				{Value: "error", Label: "Return Error"},
+			},
+			Advanced: true,
+			Order:    29,
+		},
 		"cache_type_k": {
 			Section:     "llm",
 			Label:       "KV Cache Type (K)",
@@ -257,6 +325,30 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Advanced:    true,
 			Order:       35,
 		},
+		"parameters.pooling": {
+			Section:     "parameters",
+			Label:       "Embedding Pooling",
+			Description: "How per-token embedding vectors are reduced to one embedding: the backend pools itself (default), or LocalAI pools Go-side (mean, last, decayed_mean) from raw per-token vectors",
+			Component:   "select",
+			Options: []FieldOption{
+				{Value: "", Label: "Backend (default)"},
+				{Value: "backend", Label: "Backend"},
+				{Value: "mean", Label: "Mean"},
+				{Value: "last", Label: "Last token"},
+				{Value: "decayed_mean", Label: "Decayed mean"},
+			},
+			Advanced: true,
+			Order:    36,
+		},
+		"parameters.pooling_half_life_tokens": {
+			Section:     "parameters",
+			Label:       "Pooling Half-Life (tokens)",
+			Description: "Half-life in tokens for decayed_mean pooling: a token's weight halves every this many positions counting back from the end of the conversation (default 256)",
+			Component:   "number",
+			Min:         f64(0),
+			Advanced:    true,
+			Order:       37,
+		},
 
 		// --- Templates ---
 		"template.chat": {
@@ -297,6 +389,14 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Description: "Use the chat template from the model's tokenizer config",
 			Order:       44,
 		},
+		"template.system_messages_after_first": {
+			Section:     "templates",
+			Label:       "System Messages After First",
+			Description: "How system messages that appear after the first turn are handled before templating: merge into the first system message, or forward as user messages. Empty passes them through unchanged, which strict Jinja templates reject.",
+			Component:   "select",
+			Options:     SystemMessagesAfterFirstOptions,
+			Order:       45,
+		},
 		// Router section template — kept in the templates UI section
 		// (rather than the router section under "other") so operators
 		// editing prompt shapes find all template-typed fields in one
@@ -314,9 +414,146 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 		"alias": {
 			Section:     "alias",
 			Label:       "Alias target",
-			Description: "Redirect all traffic for this model to another configured model. When set, every other field on this config is ignored and requests are served by the target model.",
+			Description: "Redirect all traffic for this model to another configured model. When set, every other field on this config is ignored, except the optional profile block, and requests are served by the target model.",
 			Component:   "model-select",
 			Order:       0,
+		},
+		"vision_alias": {
+			Section:     "alias",
+			Label:       "Vision alias",
+			Description: "Alias only. Serves requests to this alias that carry an image on this model when the alias target cannot accept images. Text requests stay on the target; the profile block applies to both.",
+			Component:   "model-select",
+			Order:       0,
+		},
+
+		"profile.system_prompt": {
+			Section:     "alias",
+			Label:       "Profile system prompt",
+			Description: "Alias only. Replaces the target's system prompt for requests to this alias; the target's backend process is reused.",
+			Component:   "textarea",
+			Order:       1,
+		},
+		"profile.mcp.remote": {
+			Section:     "alias",
+			Label:       "Profile remote MCP servers",
+			Description: "Alias only. Replaces the target's remote MCP servers (same mcpServers format as mcp.remote).",
+			Component:   "code-editor",
+			Language:    "yaml",
+			Order:       2,
+		},
+		"profile.mcp.stdio": {
+			Section:     "alias",
+			Label:       "Profile MCP STDIO servers",
+			Description: "Alias only. Replaces the target's MCP STDIO servers (same mcpServers format as mcp.stdio).",
+			Component:   "code-editor",
+			Language:    "yaml",
+			Order:       3,
+		},
+		"profile.mcp.auto": {
+			Section:     "alias",
+			Label:       "Profile: enable MCP servers automatically",
+			Description: "Alias only. Same as mcp.auto, for requests to this alias.",
+			Component:   "toggle",
+			Order:       4,
+		},
+		"profile.client_tools": {
+			Section:     "alias",
+			Label:       "Profile client tools",
+			Description: "Alias only. Same as client_tools, for requests to this alias.",
+			Component:   "select",
+			Options:     []FieldOption{{Value: "", Label: "Keep"}, {Value: "drop", Label: "Drop"}},
+			Order:       5,
+		},
+		"profile.evidence_check.numbers": {
+			Section:     "alias",
+			Label:       "Profile: mark unverified numbers",
+			Description: "Alias only. When no MCP tool ran in the request and the answer contains a number found in no input message, append a note marking it as not verified.",
+			Component:   "toggle",
+			Order:       6,
+		},
+		"profile.evidence_check.note": {
+			Section:     "alias",
+			Label:       "Profile: unverified-number note",
+			Description: "Alias only. Text appended by profile.evidence_check.numbers. Empty uses the built-in English note.",
+			Component:   "input",
+			Order:       7,
+		},
+		"profile.evidence_check.sources": {
+			Section:     "alias",
+			Label:       "Profile: append tool sources",
+			Description: "Alias only. When the answer names no http(s) URL but the request's MCP tool results do, append one line with up to five of those URLs. URLs are only taken from tool results, never invented.",
+			Component:   "toggle",
+			Order:       8,
+		},
+		"profile.evidence_check.sources_label": {
+			Section:     "alias",
+			Label:       "Profile: source line label",
+			Description: "Alias only. Label of the line appended by profile.evidence_check.sources. Empty uses \"Sources\".",
+			Component:   "input",
+			Order:       9,
+		},
+		"profile.evidence_check.urls": {
+			Section:     "alias",
+			Label:       "Profile: mark links not retrieved",
+			Description: "Alias only. When the answer names an http(s) link found neither in the request (system prompt, system, user and tool messages) nor in a successful MCP tool result of the request, append a note listing up to five such links.",
+			Component:   "toggle",
+			Order:       10,
+		},
+		"profile.evidence_check.urls_note": {
+			Section:     "alias",
+			Label:       "Profile: links-not-retrieved note",
+			Description: "Alias only. Text appended by profile.evidence_check.urls; {urls} is replaced by the links. Empty uses the built-in English note.",
+			Component:   "input",
+			Order:       11,
+		},
+		"profile.require_tool": {
+			Section:     "alias",
+			Label:       "Profile: require a tool call first",
+			Description: "Alias only. The first model call of a request with server-side MCP tools is made with tool_choice \"required\"; the follow-up calls of the tool loop use the client's tool_choice again.",
+			Component:   "toggle",
+			Order:       12,
+		},
+
+		// --- Failover ---
+		"failover.targets": {
+			Section:     "failover",
+			Label:       "Failover targets",
+			Description: "Ordered list of models that serve this chain. The first healthy target serves each request; later targets take over when it fails. Mark a local target warm to keep it loaded.",
+			Component:   "failover-targets",
+			Order:       0,
+		},
+		"failover.policy": {
+			Section: "failover", Label: "Routing policy", Component: "select", Order: 1,
+			Description: "How a request picks its target. Priority serves from the first healthy target. Least busy and round robin spread requests over every healthy target and still move on when a target fails.",
+			Options: []FieldOption{
+				{Value: "priority", Label: "Priority (default)"},
+				{Value: "least_busy", Label: "Least busy"},
+				{Value: "round_robin", Label: "Round robin"},
+			},
+		},
+		"failover.probe.interval": {
+			Section: "failover", Label: "Probe interval", Component: "input", Order: 2, Advanced: true,
+			Description: "How often an idle target is checked, as a duration (default 15s).", Placeholder: "15s",
+		},
+		"failover.probe.timeout": {
+			Section: "failover", Label: "Probe timeout", Component: "input", Order: 3, Advanced: true,
+			Description: "How long one probe may take (default 5s).", Placeholder: "5s",
+		},
+		"failover.trip.errors": {
+			Section: "failover", Label: "Errors to trip", Component: "number", Order: 4, Advanced: true,
+			Description: "Failures within the trip window that mark a target down (default 1).",
+		},
+		"failover.trip.window": {
+			Section: "failover", Label: "Trip window", Component: "input", Order: 5, Advanced: true,
+			Description: "Window in which failures are counted (default 30s).", Placeholder: "30s",
+		},
+		"failover.recovery.probes": {
+			Section: "failover", Label: "Recovery probes", Component: "number", Order: 6, Advanced: true,
+			Description: "Consecutive real test requests a target must pass before it is used again (default 3).",
+		},
+		"failover.recovery.min_dwell": {
+			Section: "failover", Label: "Minimum time on fallback", Component: "input", Order: 7, Advanced: true,
+			Description: "Minimum time on a lower target before traffic moves back to a recovered higher one (default 60s).", Placeholder: "60s",
 		},
 
 		// --- Pipeline ---
@@ -375,6 +612,20 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Component:   "number",
 			Min:         f64(0),
 			Order:       66,
+		},
+		"pipeline.diarization": {
+			Section:     "pipeline",
+			Label:       "Speaker Diarization",
+			Description: "Label speakers on each committed utterance and emit every labelled segment as a conversation.item.input_audio_transcription.segment event. Needs a transcription model that diarizes (e.g. parakeet-cpp with a diarization_model companion). Speaker labels are per turn.",
+			Component:   "toggle",
+			Order:       67,
+		},
+		"pipeline.any_to_any": {
+			Section:     "pipeline",
+			Label:       "Speech-to-Speech Model",
+			Description: "The model serves the whole speech loop itself (AudioToAudioStream), for example LFM3-Audio on llama.cpp. The Realtime session then uses this one model with no separate VAD, transcription, LLM or TTS slots. Leave off to keep the chained pipeline.",
+			Component:   "toggle",
+			Order:       69,
 		},
 		"pipeline.reasoning_effort": {
 			Section:     "pipeline",
@@ -752,6 +1003,39 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Order:       72,
 		},
 
+		// --- MCP ---
+		"mcp.remote": {
+			Section:     "mcp",
+			Label:       "Remote MCP Servers",
+			Description: "YAML or JSON string containing an mcpServers map of named remote Streamable HTTP endpoints. Each entry requires url; token optionally enables Bearer authentication.",
+			Component:   "code-editor",
+			Language:    "yaml",
+			Order:       130,
+		},
+		"mcp.stdio": {
+			Section:     "mcp",
+			Label:       "MCP STDIO Servers",
+			Description: "YAML or JSON string containing an mcpServers map of named local commands. Each entry requires command and may include args and env.",
+			Component:   "code-editor",
+			Language:    "yaml",
+			Order:       131,
+		},
+		"mcp.auto": {
+			Section:     "mcp",
+			Label:       "Enable MCP servers automatically",
+			Description: "Enable every configured MCP server on /v1/chat/completions when the request does not select servers via metadata.mcp_servers, so plain OpenAI clients get the server-side tools.",
+			Component:   "toggle",
+			Order:       132,
+		},
+		"client_tools": {
+			Section:     "mcp",
+			Label:       "Client tools",
+			Description: "What to do with tools sent by the client. Empty keeps them; \"drop\" discards them (and tool_choice) so only the model's own MCP tools are offered.",
+			Component:   "select",
+			Options:     []FieldOption{{Value: "", Label: "Keep"}, {Value: "drop", Label: "Drop"}},
+			Order:       133,
+		},
+
 		// --- TTS ---
 		"tts.voice_cloning": {
 			Section:     "tts",
@@ -775,6 +1059,13 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Component:   "input",
 			Order:       91,
 		},
+		"tts.voices": {
+			Section:     "tts",
+			Label:       "Named Voices",
+			Description: "Named voices that this model accepts. Each entry requires a name and can include language and gender metadata.",
+			Component:   "json-editor",
+			Order:       92,
+		},
 
 		// --- Diffusers ---
 		"diffusers.pipeline_type": {
@@ -793,11 +1084,19 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Options:     DiffusersSchedulerOptions,
 			Order:       81,
 		},
+		"diffusers.original_config_file": {
+			Section:     "diffusers",
+			Label:       "Original Config File",
+			Description: "Original model configuration file used when loading a single-file checkpoint",
+			Component:   "input",
+			Advanced:    true,
+			Order:       82,
+		},
 		"diffusers.cuda": {
 			Section:     "diffusers",
 			Label:       "CUDA",
 			Description: "Enable CUDA for diffusers",
-			Order:       82,
+			Order:       83,
 		},
 
 		// --- PII filtering (per-model) ---
@@ -815,6 +1114,32 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Component:            "model-multi-select",
 			AutocompleteProvider: "models:token_classify",
 			Order:                201,
+		},
+		"pii.reversible_redactions": {
+			Section:     "pii",
+			Label:       "Reversible Redactions",
+			Description: "Replace masked values with wrapped request-scoped tokens and restore them when the model returns those tokens. Supports streaming responses and never persists the substitution map.",
+			Component:   "toggle",
+			Order:       202,
+		},
+		"pii.reversible_token_prefix": {
+			Section:     "pii",
+			Label:       "Reversible Token Prefix",
+			Description: "Prefix for reversible redaction tokens. Defaults to [REDACTED:.",
+			Order:       203,
+		},
+		"pii.reversible_token_suffix": {
+			Section:     "pii",
+			Label:       "Reversible Token Suffix",
+			Description: "Suffix for reversible redaction tokens. Defaults to ].",
+			Order:       204,
+		},
+		"pii.block_unscanned_media": {
+			Section:     "pii",
+			Label:       "Block Unscanned Media",
+			Description: "Reject requests that carry content the detectors cannot inspect (images, audio, video, files) instead of forwarding it unchecked. Only applies while PII is enabled for this model.",
+			Component:   "toggle",
+			Order:       205,
 		},
 
 		// --- PII detection policy (on a token_classify detector model) ---
@@ -863,6 +1188,34 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Component:   "pii-pattern-list",
 			Order:       214,
 		},
+		"pii_detection.extend_to_next_word": {
+			Section:     "pii",
+			Label:       "Extend To Next Word",
+			Description: "Entity groups (e.g. ZIPCODE) whose detections also cover the word right after them on the same line, with the same action. Use it when the model tags one part of an identifying pair reliably but misses its neighbour, such as the town after a postal code.",
+			Component:   "string-list",
+			Order:       215,
+		},
+		"pii_detection.extend_to_previous_word": {
+			Section:     "pii",
+			Label:       "Extend To Previous Word",
+			Description: "Entity groups (e.g. LASTNAME) whose detections also cover the word right before them on the same line, with the same action, when that word consists of letters only. Use it when the model tags a surname reliably but scores the first name before it below the threshold.",
+			Component:   "string-list",
+			Order:       216,
+		},
+		"pii_detection.protected_terms": {
+			Section:     "pii",
+			Label:       "Protected Terms",
+			Description: "Values that must pass the filter unchanged even when the model tags them, e.g. known business names a name model reads as surnames. Hidden from the detector behind a placeholder and restored afterwards; matched whole-word and case-insensitively, minimum three characters.",
+			Component:   "string-list",
+			Order:       217,
+		},
+		"pii_detection.protected_terms_files": {
+			Section:     "pii",
+			Label:       "Protected Terms Files",
+			Description: "Files inside the models path with one protected term per line ('#' starts a comment). Re-read when they change, so an external process can keep the list current without a restart. A missing file is skipped with a warning.",
+			Component:   "string-list",
+			Order:       218,
+		},
 
 		// --- Cloud passthrough proxy ---
 		// These only have an effect when Backend is set to
@@ -900,11 +1253,26 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Component:   "input",
 			Order:       210,
 		},
+		"proxy.api_key": {
+			Section:     "proxy",
+			Label:       "Proxy API Key",
+			Description: "Plaintext administrator credential stored in model YAML/JSON. Use only one of api_key, api_key_env or api_key_file. Masking is not encryption.",
+			Component:   "password",
+			Order:       211,
+		},
 		"proxy.api_key_env": {
 			Section:     "proxy",
 			Label:       "Proxy API Key Env Var",
 			Description: "Name of the environment variable holding the upstream API key. Reading from env keeps the secret out of the YAML and the admin UI.",
 			Component:   "input",
+			Order:       211,
+		},
+		"proxy.remote": {
+			Section:     "proxy",
+			Label:       "Proxy Remote",
+			Description: "Id of the remote that owns this model and supplies its key. Set by the remotes feature; remove it to detach the model. Cannot be combined with api_key, api_key_env or api_key_file.",
+			Component:   "input",
+			Advanced:    true,
 			Order:       211,
 		},
 		"proxy.upstream_model": {
@@ -954,19 +1322,23 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 		"router.classifier": {
 			Section:     "router",
 			Label:       "Classifier",
-			Description: "Picks a candidate by scoring every policy label against the prompt. Only \"score\" is shipped today; it asks the classifier_model to rank each label and reads off the softmax. Empty defaults to \"score\".",
+			Description: "How the router picks labels for a prompt. Decisions returns independent label probabilities, not an exclusive choice. \"score\" asks the classifier_model to rank each policy label and reads off the softmax; \"colbert\" reranks policy descriptions against the prompt via a reranker model; \"knn\" votes over a curated corpus of labelled example prompts (seeded via the corpus API) and routes to the fallback when the prompt is unlike all corpus entries. Empty defaults to \"score\".",
 			Component:   "select",
 			Options: []FieldOption{
 				{Value: "score", Label: "Score (Arch-Router-style)"},
+				{Value: "decisions", Label: "Decisions (native probabilities)"},
+				{Value: "colbert", Label: "Colbert (reranker)"},
+				{Value: "knn", Label: "KNN (labelled corpus)"},
 			},
 			Order: 230,
 		},
 		"router.classifier_model": {
 			Section:              "router",
 			Label:                "Classifier Model",
-			Description:          "Loaded LocalAI model the score classifier asks to rank each policy label as a continuation. Must support the Score gRPC primitive (today: llama-cpp, vLLM) and use the ChatML template. Arch-Router-1.5B Q4_K_M is the canonical choice; any small ChatML instruct model also works at a higher activation_threshold.",
+			Description:          "Installed classifier model. Score uses a ChatML continuation model; Colbert uses a reranker. Decisions uses a native decision model explicitly declaring known_usecases: [decisions] on a Score-capable backend, with no ChatML template required. Not used by KNN.",
 			Component:            "model-select",
 			AutocompleteProvider: ProviderModelsScore,
+			AutocompleteBy:       &ConditionalProvider{Field: "router.classifier", Providers: map[string]string{"decisions": "models:decisions", "colbert": "models:rerank", "knn": ""}},
 			Order:                231,
 		},
 		"router.fallback": {
@@ -980,7 +1352,7 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 		"router.activation_threshold": {
 			Section:     "router",
 			Label:       "Activation Threshold",
-			Description: "Softmax-probability floor a policy must clear to join the active label set for a request. Higher → single-label dominant routes; lower → more multi-label activations. 0 picks the package default (0.15). On Arch-Router-1.5B a value around 0.40 keeps the dominant label clean without losing genuine compound activations.",
+			Description: "For Decisions, use 0.5 as a starting threshold for independent label probabilities (0 selects its default of 0.5). Switching classifiers preserves your threshold. For Score: softmax-probability floor a policy must clear to join the active label set for a request. Higher → single-label dominant routes; lower → more multi-label activations. 0 picks the package default (0.15). On Arch-Router-1.5B a value around 0.40 keeps the dominant label clean without losing genuine compound activations.",
 			Component:   "slider",
 			Min:         f64(0),
 			Max:         f64(1),
@@ -1055,6 +1427,57 @@ func DefaultRegistry() map[string]FieldMetaOverride {
 			Description: "Optional override for the local-store collection used by this router's cache. Empty defaults to \"router-cache-<router-model-name>\". Two routers sharing a store_name share their cache (rare).",
 			Component:   "input",
 			Order:       240,
+		},
+		"router.knn.embedding_model": {
+			Section:              "router",
+			Label:                "KNN: Embedding Model",
+			Description:          "Embedding model the knn classifier uses for corpus entries and incoming prompts. Required when classifier is \"knn\". Changing it invalidates stored vectors — entries recorded under a different embedder are re-embedded on load. nomic-embed-text-v1.5 is the recommended default.",
+			Component:            "model-select",
+			AutocompleteProvider: ProviderModels,
+			Order:                241,
+		},
+		"router.knn.embedding_revision": {
+			Section:     "router",
+			Label:       "KNN: Embedding Revision",
+			Description: "Optional identity suffix for embedding services or remote models whose weights may change without their LocalAI model name/config changing. Bump this value after replacing such a model so the persisted corpus is re-embedded.",
+			Component:   "input",
+			Order:       242,
+		},
+		"router.knn.k": {
+			Section:     "router",
+			Label:       "KNN: Neighbours (K)",
+			Description: "How many nearest corpus entries vote on a prompt (1-1024). 0 picks the default (3). K=1 routes on the single nearest example; larger K tolerates a mislabelled exemplar but needs denser corpus coverage per label.",
+			Component:   "number",
+			Min:         f64(0),
+			Max:         f64(float64(config.RouterKNNMaxK)),
+			Order:       243,
+		},
+		"router.knn.similarity_threshold": {
+			Section:     "router",
+			Label:       "KNN: Similarity Threshold",
+			Description: "Cosine-similarity floor a corpus entry must clear to vote. When no entry clears it the router uses the fallback model — a prompt unlike all labelled examples is treated as undecidable rather than guessed. 0 picks the default (0.80).",
+			Component:   "slider",
+			Min:         f64(0),
+			Max:         f64(1),
+			Step:        f64(0.01),
+			Order:       244,
+		},
+		"router.knn.vote_threshold": {
+			Section:     "router",
+			Label:       "KNN: Vote Threshold",
+			Description: "Similarity-weighted vote share a label needs to activate. 0 picks the default (0.5, a weighted majority). Lower values allow multi-label activations from minority neighbours; higher values demand near-unanimous neighbourhoods.",
+			Component:   "slider",
+			Min:         f64(0),
+			Max:         f64(1),
+			Step:        f64(0.05),
+			Order:       245,
+		},
+		"router.knn.store_name": {
+			Section:     "router",
+			Label:       "KNN: Store Name",
+			Description: "Optional override for the local-store collection holding the corpus vectors. Empty defaults to \"router-corpus-<router-model-name>\".",
+			Component:   "input",
+			Order:       246,
 		},
 	}
 }

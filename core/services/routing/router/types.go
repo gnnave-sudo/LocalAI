@@ -19,6 +19,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -27,6 +28,12 @@ import (
 // middleware does the schema-shape extraction); the classifier never
 // inspects the original request struct.
 type Probe struct {
+	// State preserves ordered chat content, including image-only turns. Images
+	// holds optional top-level data URLs; embedded images are not duplicated here.
+	State      json.RawMessage
+	Images     json.RawMessage
+	InputError error
+
 	// Prompt is the merged user-visible text. For chat completions it
 	// is the concatenation of message contents (separated by newlines);
 	// for plain completions it is the raw prompt.
@@ -47,7 +54,7 @@ type Probe struct {
 // surrounding middleware picks the first candidate whose Labels
 // superset the active label set; that lets one prompt activate multiple
 // policies and route to a model capable of all of them. Score is the
-// softmax probability of the top label — kept for the decision log so
+// maximum label score (independent P(true) for decisions) — kept for the decision log so
 // admins can spot uncertain calls.
 type Decision struct {
 	Labels  []string      `json:"labels"`
@@ -57,7 +64,8 @@ type Decision struct {
 	// LabelScores carries the full per-label score distribution that
 	// fed the threshold check, in policy-declaration order. Score
 	// classifier emits softmax probabilities (sum to 1.0); rerank
-	// emits independent relevance in [0, 1]. Empty on cache hits —
+	// emits independent relevance and decisions emits independent P(true)
+	// in [0, 1]. Empty on cache hits —
 	// the cache stores only the final label set, not the distribution.
 	LabelScores []LabelScore `json:"label_scores,omitempty"`
 
@@ -71,6 +79,34 @@ type Decision struct {
 	// the cosine similarity of the cache hit (0 when not cached).
 	Cached          bool    `json:"cached,omitempty"`
 	CacheSimilarity float64 `json:"cache_similarity,omitempty"`
+
+	// NearestSimilarity is the cosine similarity of the closest corpus
+	// entry the KNN classifier saw — set even when the decision fell
+	// through to the fallback because the probe was out of corpus range,
+	// which is exactly when an admin wants to know how far off the
+	// nearest labelled experience was. 0 for other classifiers.
+	NearestSimilarity float64 `json:"nearest_similarity,omitempty"`
+
+	// Neighbors lists the K corpus entries the KNN classifier retrieved,
+	// ordered by descending similarity — including neighbours below the
+	// similarity gate, which is what makes fallback decisions diagnosable
+	// (what WAS nearby, and how was it labelled). Empty for other
+	// classifiers.
+	Neighbors []NeighborRef `json:"neighbors,omitempty"`
+}
+
+// NeighborRef identifies one corpus neighbour consulted for a KNN
+// decision. ID is the entry's content hash (EntryID) — stable across
+// reseeds and re-embeds, and text-free: an external platform that
+// seeded the corpus can recompute text→ID on its own copy to bucket
+// decisions by corpus region without corpus text ever leaving the
+// server. Labels repeats the entry's label set (already public via
+// corpus stats). An empty ID with a non-zero similarity marks a
+// corrupt index payload.
+type NeighborRef struct {
+	ID         string   `json:"id,omitempty"`
+	Similarity float64  `json:"similarity"`
+	Labels     []string `json:"labels,omitempty"`
 }
 
 // LabelScore is one entry in Decision.LabelScores — a policy label and
@@ -116,7 +152,8 @@ const (
 	// model (Arch-Router-style) to score each policy label as a
 	// continuation of the routing prompt. See router/score.go for
 	// the full rationale.
-	ClassifierScore = "score"
+	ClassifierScore     = "score"
+	ClassifierDecisions = "decisions"
 
 	// ClassifierColbert picks labels by reranking each policy's
 	// description against the prompt via LocalAI's rerankers
@@ -127,7 +164,21 @@ const (
 	// `type:` field on that model's YAML controls which Reranker
 	// library mode loads. See router/rerank.go.
 	ClassifierColbert = "colbert"
+
+	// ClassifierKNN picks labels by similarity-weighted vote over a
+	// curated corpus of labelled example prompts, with an epistemic
+	// gate: probes dissimilar from all corpus entries activate no
+	// labels and route to the fallback. Needs an embedding model and
+	// a seeded corpus, not a classifier_model. See router/knn.go.
+	ClassifierKNN = "knn"
 )
+
+// AllClassifiers is the canonical classifier list. The middleware's
+// unknown-classifier error and the /api/router/status
+// available_classifiers field both derive from it, so a new classifier
+// added to the buildClassifier switch shows up on every surface by
+// extending this one slice (colbert once drifted out of both).
+var AllClassifiers = []string{ClassifierScore, ClassifierColbert, ClassifierKNN, ClassifierDecisions}
 
 // LabelFallback is the synthetic label written to the decision
 // store when the middleware uses cfg.Router.Fallback rather than a

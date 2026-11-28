@@ -2,6 +2,8 @@ package nodes
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -16,7 +18,10 @@ import (
 	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
 	"github.com/mudler/xlog"
 	ggrpc "google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
+
+const stagedInputReleaseTimeout = 30 * time.Second
 
 // FileStagingClient wraps a grpc.Backend to transparently handle file transfer
 // for distributed mode. Input files are staged on the backend node before the
@@ -37,6 +42,42 @@ type FileStagingClient struct {
 	remoteModelPath string // set during LoadModel from staged ModelPath
 }
 
+// Unwrap returns the client that this one decorates, so that a caller can ask it
+// why a dial failed. See grpc.BackendUnwrapper.
+func (c *FileStagingClient) Unwrap() grpc.Backend { return c.Backend }
+
+type ttsReference struct {
+	Audio string `json:"audio"`
+	Text  string `json:"text"`
+}
+
+func (f *FileStagingClient) stageTTSReferences(ctx context.Context, lifecycle *stagedInputLifecycle, in *pb.TTSRequest) error {
+	raw := in.Params["multi_reference_cond"]
+	if raw == "" {
+		return nil
+	}
+	var references []ttsReference
+	if err := json.Unmarshal([]byte(raw), &references); err != nil {
+		return fmt.Errorf("decode TTS references: %w", err)
+	}
+	for index := range references {
+		if !isFilePath(references[index].Audio) {
+			continue
+		}
+		backendPath, err := f.stageInputFile(ctx, lifecycle, references[index].Audio, "inputs")
+		if err != nil {
+			return fmt.Errorf("staging TTS reference %d: %w", index+1, err)
+		}
+		references[index].Audio = backendPath
+	}
+	encoded, err := json.Marshal(references)
+	if err != nil {
+		return fmt.Errorf("encode TTS references: %w", err)
+	}
+	in.Params["multi_reference_cond"] = string(encoded)
+	return nil
+}
+
 // NewFileStagingClient creates a new file staging wrapper.
 func NewFileStagingClient(inner grpc.Backend, stager FileStager, nodeID string) *FileStagingClient {
 	return &FileStagingClient{
@@ -48,21 +89,70 @@ func NewFileStagingClient(inner grpc.Backend, stager FileStager, nodeID string) 
 
 // requestID generates a unique ID for ephemeral file keys.
 func requestID() string {
-	return uuid.New().String()[:8]
+	return uuid.NewString()
+}
+
+type stagedInputLifecycle struct {
+	client    *FileStagingClient
+	requestID string
+	keys      []string
+	seen      map[string]struct{}
+}
+
+func (f *FileStagingClient) newStagedInputLifecycle() *stagedInputLifecycle {
+	return &stagedInputLifecycle{
+		client:    f,
+		requestID: requestID(),
+		keys:      []string{},
+		seen:      map[string]struct{}{},
+	}
+}
+
+func (l *stagedInputLifecycle) track(key string) {
+	if _, ok := l.seen[key]; ok {
+		return
+	}
+	l.seen[key] = struct{}{}
+	l.keys = append(l.keys, key)
+}
+
+func (l *stagedInputLifecycle) release() {
+	if len(l.keys) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), stagedInputReleaseTimeout)
+	defer cancel()
+	if releaser, ok := l.client.stager.(RequestFileReleaser); ok {
+		if err := releaser.ReleaseRemoteRequest(ctx, l.client.nodeID, l.requestID, l.keys); err != nil {
+			xlog.Warn("Failed to release staged request inputs", "node", l.client.nodeID, "requestID", l.requestID, "keyCount", len(l.keys), "error", err)
+		}
+		return
+	}
+	for _, key := range l.keys {
+		if err := l.client.stager.ReleaseRemote(ctx, l.client.nodeID, key); err != nil {
+			xlog.Warn("Failed to release staged input", "node", l.client.nodeID, "key", key, "error", err)
+		}
+	}
 }
 
 // stageInputFile uploads a local file to the remote node via the FileStager.
-// Returns the remote-local path and the ephemeral key.
-func (f *FileStagingClient) stageInputFile(ctx context.Context, reqID, localPath, category string) (string, string, error) {
+func (f *FileStagingClient) stageInputFile(
+	ctx context.Context,
+	lifecycle *stagedInputLifecycle,
+	localPath,
+	category string,
+) (string, error) {
 	basename := filepath.Base(localPath)
-	key := storage.EphemeralKey(reqID, category, basename)
+	key := storage.EphemeralKey(lifecycle.requestID, category, basename)
+	lifecycle.track(key)
 
 	remotePath, err := f.stager.EnsureRemote(ctx, f.nodeID, localPath, key)
 	if err != nil {
-		return "", "", fmt.Errorf("staging input file: %w", err)
+		return "", fmt.Errorf("staging input file: %w", err)
 	}
 
-	return remotePath, key, nil
+	return remotePath, nil
 }
 
 // retrieveOutputFile retrieves an output file from the backend to a local path.
@@ -96,27 +186,41 @@ func (f *FileStagingClient) translateModelPath(frontendPath string) string {
 		return frontendPath
 	}
 	// Use the basename of the frontend path joined with the remote ModelPath
-	return filepath.Join(rmp, filepath.Base(frontendPath))
+	return remoteJoin(rmp, filepath.Base(frontendPath))
 }
 
 func (f *FileStagingClient) Predict(ctx context.Context, in *pb.PredictOptions, opts ...ggrpc.CallOption) (*pb.Reply, error) {
-	reqID := requestID()
-	in, _ = f.stageMultimodalInputs(ctx, reqID, in)
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.PredictOptions)
+	var err error
+	in, err = f.stageMultimodalInputs(ctx, lifecycle, in)
+	if err != nil {
+		return nil, err
+	}
 	return f.Backend.Predict(ctx, in, opts...)
 }
 
 func (f *FileStagingClient) PredictStream(ctx context.Context, in *pb.PredictOptions, fn func(reply *pb.Reply), opts ...ggrpc.CallOption) error {
-	reqID := requestID()
-	in, _ = f.stageMultimodalInputs(ctx, reqID, in)
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.PredictOptions)
+	var err error
+	in, err = f.stageMultimodalInputs(ctx, lifecycle, in)
+	if err != nil {
+		return err
+	}
 	return f.Backend.PredictStream(ctx, in, fn, opts...)
 }
 
 func (f *FileStagingClient) GenerateImage(ctx context.Context, in *pb.GenerateImageRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
-	reqID := requestID()
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.GenerateImageRequest)
 
 	// Stage input source image if present
 	if in.Src != "" && isFilePath(in.Src) {
-		backendPath, _, err := f.stageInputFile(ctx, reqID, in.Src, "inputs")
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Src, "inputs")
 		if err != nil {
 			return nil, fmt.Errorf("staging image src: %w", err)
 		}
@@ -126,7 +230,7 @@ func (f *FileStagingClient) GenerateImage(ctx context.Context, in *pb.GenerateIm
 	// Stage reference images
 	for i, img := range in.RefImages {
 		if isFilePath(img) {
-			backendPath, _, err := f.stageInputFile(ctx, reqID, img, "inputs")
+			backendPath, err := f.stageInputFile(ctx, lifecycle, img, "inputs")
 			if err != nil {
 				return nil, fmt.Errorf("staging ref image: %w", err)
 			}
@@ -160,29 +264,34 @@ func (f *FileStagingClient) GenerateImage(ctx context.Context, in *pb.GenerateIm
 }
 
 func (f *FileStagingClient) GenerateVideo(ctx context.Context, in *pb.GenerateVideoRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
-	reqID := requestID()
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.GenerateVideoRequest)
 
 	// Stage start/end images and optional audio conditioning.
 	if in.StartImage != "" && isFilePath(in.StartImage) {
-		backendPath, _, err := f.stageInputFile(ctx, reqID, in.StartImage, "inputs")
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.StartImage, "inputs")
 		if err != nil {
 			return nil, fmt.Errorf("staging start image: %w", err)
 		}
 		in.StartImage = backendPath
 	}
 	if in.EndImage != "" && isFilePath(in.EndImage) {
-		backendPath, _, err := f.stageInputFile(ctx, reqID, in.EndImage, "inputs")
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.EndImage, "inputs")
 		if err != nil {
 			return nil, fmt.Errorf("staging end image: %w", err)
 		}
 		in.EndImage = backendPath
 	}
 	if in.Audio != "" && isFilePath(in.Audio) {
-		backendPath, _, err := f.stageInputFile(ctx, reqID, in.Audio, "inputs")
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Audio, "inputs")
 		if err != nil {
 			return nil, fmt.Errorf("staging video audio: %w", err)
 		}
 		in.Audio = backendPath
+	}
+	if err := f.stageVideoReferences(ctx, lifecycle, in); err != nil {
+		return nil, err
 	}
 
 	// Handle output destination
@@ -209,12 +318,137 @@ func (f *FileStagingClient) GenerateVideo(ctx context.Context, in *pb.GenerateVi
 	return result, nil
 }
 
+// stageVideoReferences stages the reference conditioning inputs of a video
+// request (ref_images, ref_audios and ref_videos) and rewrites the request to
+// the worker-side paths. A reference video is a directory of frames: every
+// frame goes to the same worker directory, in file-name order, because the
+// backend reads that directory in lexicographic order. The request must be a
+// private copy; it is modified in place.
+func (f *FileStagingClient) stageVideoReferences(ctx context.Context, lifecycle *stagedInputLifecycle, in *pb.GenerateVideoRequest) error {
+	// The same local file listed twice is uploaded once.
+	staged := map[string]string{}
+	stage := func(localPath string) (string, error) {
+		if remote, ok := staged[localPath]; ok {
+			return remote, nil
+		}
+		remote, err := f.stageInputFile(ctx, lifecycle, localPath, "inputs")
+		if err != nil {
+			return "", err
+		}
+		staged[localPath] = remote
+		return remote, nil
+	}
+
+	for i, img := range in.RefImages {
+		if !isFilePath(img) {
+			continue
+		}
+		remote, err := stage(img)
+		if err != nil {
+			return fmt.Errorf("staging video reference image %d: %w", i+1, err)
+		}
+		in.RefImages[i] = remote
+	}
+	for i, audio := range in.RefAudios {
+		if !isFilePath(audio) {
+			continue
+		}
+		remote, err := stage(audio)
+		if err != nil {
+			return fmt.Errorf("staging video reference audio %d: %w", i+1, err)
+		}
+		in.RefAudios[i] = remote
+	}
+	for i, video := range in.RefVideos {
+		if video == nil {
+			continue
+		}
+		if video.FramesDir != "" {
+			remoteDir, err := f.stageFramesDirectory(ctx, lifecycle, video.FramesDir, fmt.Sprintf("video-ref-frames-%d", i))
+			if err != nil {
+				return fmt.Errorf("staging video reference %d frames: %w", i+1, err)
+			}
+			video.FramesDir = remoteDir
+		}
+		if isFilePath(video.Audio) {
+			remote, err := stage(video.Audio)
+			if err != nil {
+				return fmt.Errorf("staging video reference %d audio: %w", i+1, err)
+			}
+			video.Audio = remote
+		}
+	}
+	return nil
+}
+
+// stageFramesDirectory uploads the files of a local directory under one
+// category, so they land together in one directory on the worker, and returns
+// that worker directory. Ephemeral keys have no nesting, so the directory is
+// flat; subdirectories are not part of a frame set and are skipped.
+func (f *FileStagingClient) stageFramesDirectory(ctx context.Context, lifecycle *stagedInputLifecycle, localDir, category string) (string, error) {
+	entries, err := os.ReadDir(localDir)
+	if err != nil {
+		return "", fmt.Errorf("reading frames directory: %w", err)
+	}
+	remoteDir := ""
+	for _, entry := range entries { // os.ReadDir sorts by file name
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		remote, err := f.stageInputFile(ctx, lifecycle, filepath.Join(localDir, entry.Name()), category)
+		if err != nil {
+			return "", err
+		}
+		remoteDir = remoteDirOf(remote)
+	}
+	if remoteDir == "" {
+		return "", fmt.Errorf("frames directory has no files")
+	}
+	return remoteDir, nil
+}
+
+func (f *FileStagingClient) Animate3D(ctx context.Context, in *pb.Animate3DRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.Animate3DRequest)
+	for name, input := range in.Inputs {
+		if input == nil || input.Type == "text" || !isFilePath(input.Data) {
+			continue
+		}
+		path, err := f.stageInputFile(ctx, lifecycle, input.Data, "inputs")
+		if err != nil {
+			return nil, fmt.Errorf("staging animation input %q: %w", name, err)
+		}
+		input.Data = path
+	}
+	frontendDst := in.Dst
+	if frontendDst != "" {
+		path, err := f.stager.AllocRemoteTemp(ctx, f.nodeID)
+		if err != nil {
+			return nil, fmt.Errorf("allocating animation output: %w", err)
+		}
+		in.Dst = path
+	}
+	result, err := f.Backend.Animate3D(ctx, in, opts...)
+	if err != nil {
+		return result, err
+	}
+	if frontendDst != "" && in.Dst != frontendDst {
+		if err := f.retrieveOutputFile(ctx, in.Dst, frontendDst); err != nil {
+			return result, fmt.Errorf("retrieving animation: %w", err)
+		}
+	}
+	return result, nil
+}
+
 func (f *FileStagingClient) Generate3D(ctx context.Context, in *pb.Generate3DRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
-	reqID := requestID()
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.Generate3DRequest)
 
 	// Stage the conditioning image or existing GLB used by 3D post-processing.
 	if in.Src != "" && isFilePath(in.Src) {
-		backendPath, _, err := f.stageInputFile(ctx, reqID, in.Src, "inputs")
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Src, "inputs")
 		if err != nil {
 			return nil, fmt.Errorf("staging 3D input asset: %w", err)
 		}
@@ -246,7 +480,9 @@ func (f *FileStagingClient) Generate3D(ctx context.Context, in *pb.Generate3DReq
 }
 
 func (f *FileStagingClient) TTS(ctx context.Context, in *pb.TTSRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
-	reqID := requestID()
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.TTSRequest)
 
 	// Translate model path from frontend to remote worker path.
 	// The model and its companion files (e.g. .onnx.json) were already staged
@@ -257,11 +493,14 @@ func (f *FileStagingClient) TTS(ctx context.Context, in *pb.TTSRequest, opts ...
 	// Voice may be a named backend speaker or a request-scoped reference WAV.
 	// Only path-shaped values are staged; speaker IDs pass through unchanged.
 	if in.Voice != "" && isFilePath(in.Voice) {
-		backendPath, _, err := f.stageInputFile(ctx, reqID, in.Voice, "inputs")
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Voice, "inputs")
 		if err != nil {
 			return nil, fmt.Errorf("staging TTS voice reference: %w", err)
 		}
 		in.Voice = backendPath
+	}
+	if err := f.stageTTSReferences(ctx, lifecycle, in); err != nil {
+		return nil, err
 	}
 
 	// Handle output destination
@@ -289,29 +528,36 @@ func (f *FileStagingClient) TTS(ctx context.Context, in *pb.TTSRequest, opts ...
 }
 
 func (f *FileStagingClient) TTSStream(ctx context.Context, in *pb.TTSRequest, fn func(*pb.Reply), opts ...ggrpc.CallOption) error {
-	reqID := requestID()
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.TTSRequest)
 
 	// Translate model path from frontend to remote worker path (same as TTS above)
 	if in.Model != "" && isFilePath(in.Model) {
 		in.Model = f.translateModelPath(in.Model)
 	}
 	if in.Voice != "" && isFilePath(in.Voice) {
-		backendPath, _, err := f.stageInputFile(ctx, reqID, in.Voice, "inputs")
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Voice, "inputs")
 		if err != nil {
 			return fmt.Errorf("staging streaming TTS voice reference: %w", err)
 		}
 		in.Voice = backendPath
+	}
+	if err := f.stageTTSReferences(ctx, lifecycle, in); err != nil {
+		return err
 	}
 
 	return f.Backend.TTSStream(ctx, in, fn, opts...)
 }
 
 func (f *FileStagingClient) SoundGeneration(ctx context.Context, in *pb.SoundGenerationRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
-	reqID := requestID()
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.SoundGenerationRequest)
 
 	// Stage input source
 	if in.Src != nil && *in.Src != "" && isFilePath(*in.Src) {
-		backendPath, _, err := f.stageInputFile(ctx, reqID, *in.Src, "inputs")
+		backendPath, err := f.stageInputFile(ctx, lifecycle, *in.Src, "inputs")
 		if err != nil {
 			return nil, fmt.Errorf("staging sound src: %w", err)
 		}
@@ -342,12 +588,182 @@ func (f *FileStagingClient) SoundGeneration(ctx context.Context, in *pb.SoundGen
 	return result, nil
 }
 
-func (f *FileStagingClient) AudioTranscription(ctx context.Context, in *pb.TranscriptRequest, opts ...ggrpc.CallOption) (*pb.TranscriptResult, error) {
-	reqID := requestID()
+func (f *FileStagingClient) SoundDetection(ctx context.Context, in *pb.SoundDetectionRequest, opts ...ggrpc.CallOption) (*pb.SoundDetectionResponse, error) {
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.SoundDetectionRequest)
+	if in.Src != "" && isFilePath(in.Src) {
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Src, "inputs")
+		if err != nil {
+			return nil, fmt.Errorf("staging audio for sound detection: %w", err)
+		}
+		in.Src = backendPath
+	}
+	return f.Backend.SoundDetection(ctx, in, opts...)
+}
+
+func (f *FileStagingClient) Diarize(ctx context.Context, in *pb.DiarizeRequest, opts ...ggrpc.CallOption) (*pb.DiarizeResponse, error) {
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.DiarizeRequest)
 
 	// Stage input audio file
 	if in.Dst != "" && isFilePath(in.Dst) {
-		backendPath, _, err := f.stageInputFile(ctx, reqID, in.Dst, "inputs")
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Dst, "inputs")
+		if err != nil {
+			return nil, fmt.Errorf("staging audio for diarization: %w", err)
+		}
+		in.Dst = backendPath
+	}
+
+	return f.Backend.Diarize(ctx, in, opts...)
+}
+
+// VoiceVerify stages both clips on the worker. The HTTP layer writes request
+// audio to a temp file on the frontend, and a remote backend cannot open that
+// path.
+func (f *FileStagingClient) VoiceVerify(ctx context.Context, in *pb.VoiceVerifyRequest, opts ...ggrpc.CallOption) (*pb.VoiceVerifyResponse, error) {
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.VoiceVerifyRequest)
+
+	if in.Audio1 != "" && isFilePath(in.Audio1) {
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Audio1, "inputs")
+		if err != nil {
+			return nil, fmt.Errorf("staging first audio for voice verify: %w", err)
+		}
+		in.Audio1 = backendPath
+	}
+	if in.Audio2 != "" && isFilePath(in.Audio2) {
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Audio2, "inputs")
+		if err != nil {
+			return nil, fmt.Errorf("staging second audio for voice verify: %w", err)
+		}
+		in.Audio2 = backendPath
+	}
+
+	return f.Backend.VoiceVerify(ctx, in, opts...)
+}
+
+// VoiceAnalyze stages the clip on the worker; see VoiceVerify.
+func (f *FileStagingClient) VoiceAnalyze(ctx context.Context, in *pb.VoiceAnalyzeRequest, opts ...ggrpc.CallOption) (*pb.VoiceAnalyzeResponse, error) {
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.VoiceAnalyzeRequest)
+
+	if in.Audio != "" && isFilePath(in.Audio) {
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Audio, "inputs")
+		if err != nil {
+			return nil, fmt.Errorf("staging audio for voice analyze: %w", err)
+		}
+		in.Audio = backendPath
+	}
+
+	return f.Backend.VoiceAnalyze(ctx, in, opts...)
+}
+
+// VoiceEmbed stages the clip on the worker; see VoiceVerify. Register and
+// identify go through this call too.
+func (f *FileStagingClient) VoiceEmbed(ctx context.Context, in *pb.VoiceEmbedRequest, opts ...ggrpc.CallOption) (*pb.VoiceEmbedResponse, error) {
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.VoiceEmbedRequest)
+
+	if in.Audio != "" && isFilePath(in.Audio) {
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Audio, "inputs")
+		if err != nil {
+			return nil, fmt.Errorf("staging audio for voice embed: %w", err)
+		}
+		in.Audio = backendPath
+	}
+
+	return f.Backend.VoiceEmbed(ctx, in, opts...)
+}
+
+// AudioTransform stages the input and reference audio on the worker, runs the
+// transform into a worker-side temp file and brings every output back to the
+// frontend paths the caller asked for.
+//
+// A multi-output transform (source separation) writes one file per stem next
+// to dst on the worker and reports their worker paths in the result. Each one
+// is retrieved beside the frontend dst, named like the backend names
+// siblings, and the result is rewritten to frontend paths. Any retrieval failure is
+// an error: a caller that gets a result naming a missing file cannot tell it
+// from a backend bug.
+func (f *FileStagingClient) AudioTransform(ctx context.Context, in *pb.AudioTransformRequest, opts ...ggrpc.CallOption) (*pb.AudioTransformResult, error) {
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.AudioTransformRequest)
+
+	if in.AudioPath != "" && isFilePath(in.AudioPath) {
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.AudioPath, "inputs")
+		if err != nil {
+			return nil, fmt.Errorf("staging audio for transform: %w", err)
+		}
+		in.AudioPath = backendPath
+	}
+	if in.ReferencePath != "" && isFilePath(in.ReferencePath) {
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.ReferencePath, "inputs")
+		if err != nil {
+			return nil, fmt.Errorf("staging reference audio for transform: %w", err)
+		}
+		in.ReferencePath = backendPath
+	}
+
+	frontendDst := in.Dst
+	if frontendDst != "" {
+		tmpPath, err := f.stager.AllocRemoteTemp(ctx, f.nodeID)
+		if err != nil {
+			return nil, fmt.Errorf("allocating temp for transform output: %w", err)
+		}
+		in.Dst = tmpPath
+	}
+
+	result, err := f.Backend.AudioTransform(ctx, in, opts...)
+	if err != nil || frontendDst == "" || in.Dst == frontendDst {
+		return result, err
+	}
+
+	if err := f.retrieveOutputFile(ctx, in.Dst, frontendDst); err != nil {
+		return nil, fmt.Errorf("retrieving transform output: %w", err)
+	}
+	if result == nil {
+		return result, nil
+	}
+	result.Dst = frontendDst
+
+	// The backend writes each stem beside its dst as "<stem of dst>.<name><ext>".
+	// The worker dst is a temp name, so the frontend names are built the same
+	// way from the frontend dst: that is where the caller looks for them.
+	ext := filepath.Ext(frontendDst)
+	localPrefix := strings.TrimSuffix(frontendDst, ext)
+	if ext == "" {
+		ext = ".wav"
+	}
+	for _, stem := range result.Stems {
+		if stem.Dst == "" {
+			continue
+		}
+		if stem.Name == "" {
+			return nil, fmt.Errorf("transform stem %q has no name", stem.Dst)
+		}
+		localStem := localPrefix + "." + stem.Name + ext
+		if err := f.retrieveOutputFile(ctx, stem.Dst, localStem); err != nil {
+			return nil, fmt.Errorf("retrieving transform stem %q: %w", stem.Name, err)
+		}
+		stem.Dst = localStem
+	}
+	return result, nil
+}
+
+func (f *FileStagingClient) AudioTranscription(ctx context.Context, in *pb.TranscriptRequest, opts ...ggrpc.CallOption) (*pb.TranscriptResult, error) {
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.TranscriptRequest)
+
+	// Stage input audio file
+	if in.Dst != "" && isFilePath(in.Dst) {
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Dst, "inputs")
 		if err != nil {
 			return nil, fmt.Errorf("staging audio for transcription: %w", err)
 		}
@@ -358,11 +774,13 @@ func (f *FileStagingClient) AudioTranscription(ctx context.Context, in *pb.Trans
 }
 
 func (f *FileStagingClient) AudioTranscriptionStream(ctx context.Context, in *pb.TranscriptRequest, fn func(chunk *pb.TranscriptStreamResponse), opts ...ggrpc.CallOption) error {
-	reqID := requestID()
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.TranscriptRequest)
 
 	// Stage input audio file
 	if in.Dst != "" && isFilePath(in.Dst) {
-		backendPath, _, err := f.stageInputFile(ctx, reqID, in.Dst, "inputs")
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Dst, "inputs")
 		if err != nil {
 			return fmt.Errorf("staging audio for transcription stream: %w", err)
 		}
@@ -375,7 +793,9 @@ func (f *FileStagingClient) AudioTranscriptionStream(ctx context.Context, in *pb
 func (f *FileStagingClient) ExportModel(ctx context.Context, in *pb.ExportModelRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
 	frontendOutputPath := in.OutputPath
 	if frontendOutputPath != "" {
-		os.MkdirAll(frontendOutputPath, 0750)
+		if err := os.MkdirAll(frontendOutputPath, 0750); err != nil {
+			xlog.Warn("Failed to create export output directory", "path", frontendOutputPath, "error", err)
+		}
 	}
 
 	result, err := f.Backend.ExportModel(ctx, in, opts...)
@@ -402,7 +822,9 @@ func (f *FileStagingClient) ExportModel(ctx context.Context, in *pb.ExportModelR
 		for _, relPath := range files {
 			key := keyPrefix + "/" + relPath
 			localDst := filepath.Join(frontendOutputPath, relPath)
-			os.MkdirAll(filepath.Dir(localDst), 0750)
+			if err := os.MkdirAll(filepath.Dir(localDst), 0750); err != nil {
+				xlog.Warn("Failed to create directory for export file", "path", filepath.Dir(localDst), "error", err)
+			}
 
 			if err := f.stager.FetchRemoteByKey(ctx, f.nodeID, key, localDst); err != nil {
 				return &pb.Result{Success: false, Message: fmt.Sprintf("fetching export file %s: %v", relPath, err)}, nil
@@ -417,7 +839,9 @@ func (f *FileStagingClient) ExportModel(ctx context.Context, in *pb.ExportModelR
 func (f *FileStagingClient) StartQuantization(ctx context.Context, in *pb.QuantizationRequest, opts ...ggrpc.CallOption) (*pb.QuantizationJobResult, error) {
 	// Ensure the local output directory exists so the fetched file can be written
 	if in.OutputDir != "" {
-		os.MkdirAll(in.OutputDir, 0750)
+		if err := os.MkdirAll(in.OutputDir, 0750); err != nil {
+			xlog.Warn("Failed to create quantization output directory", "path", in.OutputDir, "error", err)
+		}
 	}
 	return f.Backend.StartQuantization(ctx, in, opts...)
 }
@@ -444,31 +868,46 @@ func (f *FileStagingClient) QuantizationProgress(ctx context.Context, in *pb.Qua
 
 // stageMultimodalInputs stages Images, Videos, Audios fields in PredictOptions
 // if they are file paths (not base64 or URLs).
-func (f *FileStagingClient) stageMultimodalInputs(ctx context.Context, reqID string, in *pb.PredictOptions) (*pb.PredictOptions, []string) {
-	var keys []string
-	in.Images = f.stagePathSlice(ctx, reqID, in.Images, "inputs", &keys)
-	in.Videos = f.stagePathSlice(ctx, reqID, in.Videos, "inputs", &keys)
-	in.Audios = f.stagePathSlice(ctx, reqID, in.Audios, "inputs", &keys)
-	return in, keys
+func (f *FileStagingClient) stageMultimodalInputs(
+	ctx context.Context,
+	lifecycle *stagedInputLifecycle,
+	in *pb.PredictOptions,
+) (*pb.PredictOptions, error) {
+	var err error
+	in.Images, err = f.stagePathSlice(ctx, lifecycle, in.Images, "inputs")
+	if err != nil {
+		return nil, fmt.Errorf("staging predict images: %w", err)
+	}
+	in.Videos, err = f.stagePathSlice(ctx, lifecycle, in.Videos, "inputs")
+	if err != nil {
+		return nil, fmt.Errorf("staging predict videos: %w", err)
+	}
+	in.Audios, err = f.stagePathSlice(ctx, lifecycle, in.Audios, "inputs")
+	if err != nil {
+		return nil, fmt.Errorf("staging predict audios: %w", err)
+	}
+	return in, nil
 }
 
-func (f *FileStagingClient) stagePathSlice(ctx context.Context, reqID string, paths []string, category string, keys *[]string) []string {
+func (f *FileStagingClient) stagePathSlice(
+	ctx context.Context,
+	lifecycle *stagedInputLifecycle,
+	paths []string,
+	category string,
+) ([]string, error) {
 	result := make([]string, len(paths))
 	for i, p := range paths {
 		if isFilePath(p) {
-			backendPath, key, err := f.stageInputFile(ctx, reqID, p, category)
+			backendPath, err := f.stageInputFile(ctx, lifecycle, p, category)
 			if err != nil {
-				xlog.Warn("Failed to stage multimodal file, passing through", "path", p, "error", err)
-				result[i] = p
-				continue
+				return nil, fmt.Errorf("staging %q: %w", p, err)
 			}
 			result[i] = backendPath
-			*keys = append(*keys, key)
 		} else {
 			result[i] = p
 		}
 	}
-	return result
+	return result, nil
 }
 
 // isFilePath checks if a string looks like a local file path (not base64 or URL).
@@ -484,8 +923,25 @@ func isFilePath(s string) bool {
 	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
 		return false
 	}
+	// Raw JPEG base64 begins with /9j because every JPEG starts with the
+	// FF D8 FF marker. Do not mistake that leading slash for an absolute path.
+	if isRawJPEGBase64(s) {
+		return false
+	}
 	// Starts with / (absolute path) or contains path separator
 	return s[0] == '/' || filepath.IsAbs(s)
+}
+
+func isRawJPEGBase64(s string) bool {
+	if len(s) < 4 {
+		return false
+	}
+	prefix, err := base64.StdEncoding.DecodeString(s[:4])
+	if err != nil || len(prefix) != 3 || prefix[0] != 0xff || prefix[1] != 0xd8 || prefix[2] != 0xff {
+		return false
+	}
+	_, err = io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(s)))
+	return err == nil
 }
 
 // copyFile copies src to dst.
@@ -493,12 +949,12 @@ func copyFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0750); err != nil {
 		return err
 	}
-	in, err := os.Open(src)
+	in, err := os.Open(src) // #nosec G304 -- src is a path the staging client built itself from a model or output directory, never a request value
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
+	out, err := os.Create(dst) // #nosec G304 -- dst is a path the staging client built itself from a model or output directory, never a request value
 	if err != nil {
 		return err
 	}
@@ -508,4 +964,31 @@ func copyFile(src, dst string) error {
 		return copyErr
 	}
 	return closeErr
+}
+
+func (f *FileStagingClient) TTSLive(ctx context.Context, in *pb.TTSRequest, text <-chan string, fn func([]byte) error) error {
+	lifecycle := f.newStagedInputLifecycle()
+	defer lifecycle.release()
+	in = proto.Clone(in).(*pb.TTSRequest)
+
+	// Translate model path from frontend to remote worker path (same as TTS above)
+	if in.Model != "" && isFilePath(in.Model) {
+		in.Model = f.translateModelPath(in.Model)
+	}
+	if in.Voice != "" && isFilePath(in.Voice) {
+		backendPath, err := f.stageInputFile(ctx, lifecycle, in.Voice, "inputs")
+		if err != nil {
+			return fmt.Errorf("staging streaming TTS voice reference: %w", err)
+		}
+		in.Voice = backendPath
+	}
+	if err := f.stageTTSReferences(ctx, lifecycle, in); err != nil {
+		return err
+	}
+
+	live, ok := f.Backend.(grpc.TTSLiveBackend)
+	if !ok {
+		return fmt.Errorf("backend does not support incremental text TTS")
+	}
+	return live.TTSLive(ctx, in, text, fn)
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/gallery"
@@ -55,6 +56,18 @@ func (g *GalleryService) backendHandler(op *ManagementOp[gallery.GalleryBackend,
 	// ctx. DeleteBackend takes no context and cannot be interrupted, so a Cancel
 	// button on a running removal is one the server cannot honour.
 	g.UpdateStatus(op.ID, &OpStatus{Message: fmt.Sprintf("processing backend: %s", op.GalleryElementName), Progress: 0, Cancellable: !op.Delete})
+	legacyCoalescer := newLegacyProgressCoalescer(250*time.Millisecond, func(update legacyProgressUpdate) {
+		status := &OpStatus{Message: fmt.Sprintf(processingMessage, update.fileName, update.total, update.current), FileName: update.fileName, Progress: update.percentage, TotalFileSize: update.total, DownloadedFileSize: update.current, Cancellable: true}
+		if currentBytes, ok := parseDisplayedBytes(update.current); ok {
+			if totalBytes, totalOK := parseDisplayedBytes(update.total); totalOK {
+				status.CurrentBytes = currentBytes
+				status.TotalBytes = totalBytes
+			}
+		}
+		status.GalleryElementName = op.GalleryElementName
+		g.UpdateStatus(op.ID, status)
+	})
+	defer legacyCoalescer.Close()
 
 	// displayDownload displays the download progress
 	progressCallback := func(fileName string, current string, total string, percentage float64) {
@@ -66,7 +79,7 @@ func (g *GalleryService) backendHandler(op *ManagementOp[gallery.GalleryBackend,
 			default:
 			}
 		}
-		g.UpdateStatus(op.ID, &OpStatus{Message: fmt.Sprintf(processingMessage, fileName, total, current), FileName: fileName, Progress: percentage, TotalFileSize: total, DownloadedFileSize: current, Cancellable: true})
+		legacyCoalescer.Sink(fileName, current, total, percentage)
 		utils.DisplayDownloadFunction(fileName, current, total, percentage)
 	}
 
@@ -88,8 +101,10 @@ func (g *GalleryService) backendHandler(op *ManagementOp[gallery.GalleryBackend,
 		}
 	}
 	if err != nil {
-		// Check if error is due to cancellation
-		if op.Context != nil && errors.Is(err, op.Context.Err()) {
+		legacyCoalescer.Close()
+		// Check if error is due to cancellation. A restore that failed
+		// after the cancel is a failure: the previous build is not back.
+		if op.Context != nil && errors.Is(err, op.Context.Err()) && !errors.Is(err, gallery.ErrUpgradeRestore) {
 			g.UpdateStatus(op.ID, &OpStatus{
 				Cancelled:          true,
 				Processed:          true,
@@ -106,15 +121,33 @@ func (g *GalleryService) backendHandler(op *ManagementOp[gallery.GalleryBackend,
 			// next pass will reconcile the actual outcome via backend.list.
 			xlog.Info("worker still installing in background", "backend", op.GalleryElementName, "error", err)
 			g.UpdateStatus(op.ID, &OpStatus{
-				Processed:          true,
+				Processed: true,
+				// An upgrade whose reply is lost has no known outcome: the
+				// run must not count it as updated or failed.
+				Unconfirmed:        op.Upgrade,
 				GalleryElementName: op.GalleryElementName,
 				Message:            fmt.Sprintf("backend %s: worker still installing in background; reconciler will confirm completion (%v)", op.GalleryElementName, err),
 				Cancellable:        false,
 			})
 			return nil
 		}
+		if op.Upgrade {
+			// Every failed upgrade leaves with a code, so a reader never has
+			// to parse the text. The step that failed has already set its own.
+			err = gallery.WithUpgradeCode(gallery.UpgradeFailureUnknown, err)
+		}
 		xlog.Error("error installing backend", "error", err, "backend", op.GalleryElementName)
-		if !op.Delete {
+		// A refused op wrote nothing, so there is nothing to clean up — and
+		// the name may belong to an installed backend a forced reinstall
+		// targeted. An upgrade must never run this cleanup either: its name
+		// is the installed, working build, gallery.UpgradeBackend restores it
+		// when its own swap fails, and a failure before the swap leaves it
+		// untouched. Removing it here would turn a failed upgrade into a
+		// lost backend.
+		// A forced install whose new build failed its start check replaced a
+		// build that existed: the error carries a code, and the previous build
+		// is back in place (or kept aside). Removing the name would delete it.
+		if !op.Delete && !op.Upgrade && !errors.Is(err, gallery.ErrBackendInstallDisabled) && gallery.UpgradeCodeOf(err) == "" {
 			// If we didn't install the backend, we need to make sure we don't have a leftover directory
 			gallery.DeleteBackendFromSystem(systemState, op.GalleryElementName)
 		}
@@ -136,12 +169,13 @@ func (g *GalleryService) backendHandler(op *ManagementOp[gallery.GalleryBackend,
 		Op:      opName,
 	})
 
+	legacyCoalescer.Close()
 	g.UpdateStatus(op.ID,
 		&OpStatus{
 			Deletion:           op.Delete,
 			Processed:          true,
 			GalleryElementName: op.GalleryElementName,
-			Message:            "completed",
+			Message:            MessageCompleted,
 			Progress:           100,
 			Cancellable:        false})
 	return nil
@@ -155,7 +189,9 @@ func (g *GalleryService) backendHandler(op *ManagementOp[gallery.GalleryBackend,
 // always writes, but a bare gallery name is an "ensure installed" — the
 // LOCALAI_EXTERNAL_BACKENDS boot loop runs it on every start and must not
 // re-download an installed, runnable backend.
-func InstallExternalBackend(ctx context.Context, galleries []config.Gallery, systemState *system.SystemState, modelLoader *model.ModelLoader, downloadStatus func(string, string, string, float64), backend, name, alias string, force, requireIntegrity bool) error {
+//
+// opts change how an installed build is replaced (gallery.WithStartCheck).
+func InstallExternalBackend(ctx context.Context, galleries []config.Gallery, systemState *system.SystemState, modelLoader *model.ModelLoader, downloadStatus func(string, string, string, float64), backend, name, alias string, force, requireIntegrity bool, opts ...gallery.BackendInstallOption) error {
 	uri := downloader.URI(backend)
 	switch {
 	case uri.LooksLikeDir():
@@ -169,7 +205,7 @@ func InstallExternalBackend(ctx context.Context, galleries []config.Gallery, sys
 			},
 			Alias: alias,
 			URI:   backend,
-		}, downloadStatus, requireIntegrity); err != nil {
+		}, downloadStatus, requireIntegrity, opts...); err != nil {
 			return fmt.Errorf("error installing backend %s: %w", backend, err)
 		}
 	case uri.LooksLikeOCI() && !uri.LooksLikeOCIFile():
@@ -183,7 +219,7 @@ func InstallExternalBackend(ctx context.Context, galleries []config.Gallery, sys
 			},
 			Alias: alias,
 			URI:   backend,
-		}, downloadStatus, requireIntegrity); err != nil {
+		}, downloadStatus, requireIntegrity, opts...); err != nil {
 			return fmt.Errorf("error installing backend %s: %w", backend, err)
 		}
 	case uri.LooksLikeOCIFile():
@@ -205,7 +241,7 @@ func InstallExternalBackend(ctx context.Context, galleries []config.Gallery, sys
 			},
 			Alias: alias,
 			URI:   backend,
-		}, downloadStatus, requireIntegrity); err != nil {
+		}, downloadStatus, requireIntegrity, opts...); err != nil {
 			return fmt.Errorf("error installing backend %s: %w", backend, err)
 		}
 	default:
@@ -213,7 +249,7 @@ func InstallExternalBackend(ctx context.Context, galleries []config.Gallery, sys
 		if name != "" || alias != "" {
 			return fmt.Errorf("specifying a name or alias is not supported for gallery backends")
 		}
-		err := gallery.InstallBackendFromGallery(ctx, galleries, systemState, modelLoader, backend, downloadStatus, force, requireIntegrity)
+		err := gallery.InstallBackendFromGallery(ctx, galleries, systemState, modelLoader, backend, downloadStatus, force, requireIntegrity, opts...)
 		if err != nil {
 			return fmt.Errorf("error installing backend %s: %w", backend, err)
 		}

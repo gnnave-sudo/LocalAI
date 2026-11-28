@@ -62,9 +62,11 @@ var UsecaseOptions = []FieldOption{
 	{Value: "rerank", Label: "Rerank"},
 	{Value: "score", Label: "Score (Router Classifier)"},
 	{Value: "image", Label: "Image"},
+	{Value: "upscale", Label: "Image upscaling"},
 	{Value: "vision", Label: "Vision"},
 	{Value: "detection", Label: "Detection"},
 	{Value: "depth", Label: "Depth"},
+	{Value: "forecast", Label: "Forecast"},
 	{Value: "face_recognition", Label: "Face Recognition"},
 	{Value: "transcript", Label: "Transcript"},
 	{Value: "diarization", Label: "Diarization"},
@@ -98,4 +100,13 @@ var DiffusersSchedulerOptions = []FieldOption{
 	{Value: "dpm_singlestep", Label: "DPM Singlestep"},
 	{Value: "heun", Label: "Heun"},
 	{Value: "unipc", Label: "UniPC"},
+}
+
+// SystemMessagesAfterFirstOptions are the values of template.system_messages_after_first:
+// how system messages that appear after the first turn are handled before the chat
+// template runs (empty = pass through unchanged, which strict Jinja templates reject).
+var SystemMessagesAfterFirstOptions = []FieldOption{
+	{Value: "", Label: "Pass through (default)"},
+	{Value: "merge", Label: "Merge into the first system message"},
+	{Value: "user", Label: "Forward as user messages"},
 }

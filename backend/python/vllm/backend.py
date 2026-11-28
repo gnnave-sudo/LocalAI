@@ -10,7 +10,6 @@ import os
 import json
 import time
 import gc
-import tempfile
 from typing import List
 from PIL import Image
 
@@ -20,8 +19,10 @@ import backend_pb2_grpc
 import grpc
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'common'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'common'))
+from python_utils import attach_media_parts
 from grpc_auth import get_auth_interceptors
 from model_utils import resolve_model_reference
+from temp_utils import materialize_base64
 from vllm_utils import apply_options_to_engine_args, normalize_option_key
 
 from vllm.engine.arg_utils import AsyncEngineArgs
@@ -50,6 +51,18 @@ try:
 except ImportError:
     HAS_REASONING_PARSERS = False
 
+# vLLM >= 0.30 composes reasoning and tool parsing into one per-delta parser
+# (ParserManager / Parser.parse_delta) — the one its own OpenAI server uses
+# for streaming.
+try:
+    from vllm.parser.parser_manager import ParserManager
+    from vllm.entrypoints.openai.chat_completion.protocol import (
+        ChatCompletionRequest as _ParserRequest,
+    )
+    HAS_STREAM_PARSER = True
+except ImportError:
+    HAS_STREAM_PARSER = False
+
 # vLLM >= 0.23 renamed GuidedDecodingParams -> StructuredOutputsParams and the
 # SamplingParams field guided_decoding -> structured_outputs.
 try:
@@ -59,6 +72,12 @@ except ImportError:
     HAS_GUIDED_DECODING = False
 
 _ONE_DAY_IN_SECONDS = 60 * 60 * 24
+
+# proto3 has no field presence, so an explicit 0 is indistinguishable from
+# "unset". These two fields have a meaningful zero a caller can intend:
+# temperature 0 is greedy decoding, and 0 is a valid seed.
+_EXPLICIT_ZERO_FIELDS = ("Temperature", "Seed")
+
 
 # If MAX_WORKERS are specified in the environment use it, otherwise default to 1
 MAX_WORKERS = int(os.environ.get('PYTHON_GRPC_MAX_WORKERS', '1'))
@@ -300,6 +319,20 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             except Exception as e:
                 print(f"Failed to load reasoning_parser {opts.get('reasoning_parser')}: {e}", file=sys.stderr)
 
+        # With a reasoning parser, streaming has to split reasoning from content
+        # per delta. Use vLLM's composed parser for that (reasoning + tools).
+        self.stream_parser_cls = None
+        if HAS_STREAM_PARSER and self.reasoning_parser_cls is not None:
+            try:
+                self.stream_parser_cls = ParserManager.get_parser(
+                    tool_parser_name=opts.get("tool_parser") if self.tool_parser_cls else None,
+                    reasoning_parser_name=opts.get("reasoning_parser"),
+                    enable_auto_tools=True,
+                )
+            except Exception as e:
+                print(f"Streaming parser unavailable, streaming raw deltas: {e!r}", file=sys.stderr)
+                self.stream_parser_cls = None
+
         print("Model loaded successfully", file=sys.stderr)
         return backend_pb2.Result(message="Model loaded successfully", success=True)
 
@@ -336,7 +369,10 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details("No embeddings were calculated.")
             return backend_pb2.EmbeddingResult()
-        return backend_pb2.EmbeddingResult(embeddings=outputs[0].outputs.embedding)
+        return backend_pb2.EmbeddingResult(
+            embeddings=outputs[0].outputs.embedding,
+            layout=backend_pb2.EMBEDDING_LAYOUT_FINAL,
+        )
 
     async def PredictStream(self, request, context):
         """
@@ -377,6 +413,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 del self.tokenizer
             self.tool_parser_cls = None
             self.reasoning_parser_cls = None
+            self.stream_parser_cls = None
             gc.collect()
             try:
                 import torch
@@ -520,9 +557,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             context.set_details(str(e))
             return backend_pb2.ScoreResponse()
 
-    async def _predict(self, request, context, streaming=False):
-        # Build the sampling parameters
-        # NOTE: this must stay in sync with the vllm backend
+    def _build_sampling_params(self, request):
         request_to_sampling_params = {
             "N": "n",
             "PresencePenalty": "presence_penalty",
@@ -547,13 +582,213 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             "TruncatePromptTokens": "truncate_prompt_tokens",
         }
 
-        sampling_params = SamplingParams(top_p=0.9, max_tokens=200)
-
+        # Construct SamplingParams from the collected values, as vLLM's own
+        # OpenAI server does. Assigning them with setattr after construction
+        # skipped __post_init__ and left protobuf repeated fields (StopPrompts)
+        # as RepeatedScalarContainer, which vLLM's argument checks and the
+        # msgpack encoder to the engine core reject: every request with `stop`
+        # failed. Invalid values now raise vLLM's validation error here.
+        # max_tokens=None allows generation up to the remaining model context,
+        # which is what OpenAI clients expect when they omit max_tokens. A fixed
+        # default silently truncated those requests while still reporting
+        # finish_reason "stop".
+        kwargs = {"top_p": 0.9, "max_tokens": None}
         for request_field, param_field in request_to_sampling_params.items():
             if hasattr(request, request_field):
                 value = getattr(request, request_field)
-                if value not in (None, 0, [], False):
-                    setattr(sampling_params, param_field, value)
+                # See _EXPLICIT_ZERO_FIELDS: temperature 0 is greedy decoding
+                # and 0 is a valid seed, so neither may be filtered out.
+                if request_field in _EXPLICIT_ZERO_FIELDS or value not in (None, 0, [], False):
+                    if not isinstance(value, (str, bytes, int, float, bool)):
+                        value = list(value)  # protobuf repeated field -> list
+                    kwargs[param_field] = value
+
+        return SamplingParams(**kwargs)
+
+    def _new_reasoning_parser(self, chat_template_kwargs):
+        """Build the reasoning parser, telling it whether thinking is on.
+
+        vLLM's newer parser engines decide their *initial state* from
+        ``chat_template_kwargs``: ``Qwen3Parser`` reads
+        ``chat_template_kwargs["enable_thinking"]`` and defaults to ``True``,
+        starting in the REASONING state. Constructed without it, a completion
+        produced with thinking disabled is classified as reasoning end to end,
+        and the answer is reported in both ``reasoning_content`` and
+        ``content``.
+
+        vLLM's own OpenAI server forwards the request's chat template kwargs
+        here; this backend renders the template itself, so it forwards the
+        same dict. Older parsers do not accept the argument — fall back to the
+        plain constructor for those.
+        """
+        try:
+            return self.reasoning_parser_cls(
+                self.tokenizer, chat_template_kwargs=chat_template_kwargs or {},
+            )
+        except TypeError:
+            return self.reasoning_parser_cls(self.tokenizer)
+
+    @staticmethod
+    def _split_reasoning(rp, generated_text, prompt, reasoning, content):
+        """Decide what the reasoning parser's output actually means.
+
+        Covers the *older* parser shape, which has no initial state to set:
+        ``BaseThinkingReasoningParser.extract_reasoning`` documents its own
+        fallback — "For models that may not generate start token, assume the
+        reasoning content is always at the start." When no end token is
+        present it returns *everything* as reasoning and ``None`` as content,
+        which is right for a truncated reasoning run and wrong for a
+        completion that never contained reasoning at all.
+
+        Taking ``None`` content to mean "keep the raw text" then duplicates
+        the answer into both fields.
+
+        The prompt says which case it is. A template with thinking on leaves
+        the reasoning block open (the prompt ends with the start token); with
+        thinking off it closes the block in the prompt, so the completion is
+        plain content. Parsers that expose no token pair (the engine-based
+        adapters, which take the ``chat_template_kwargs`` route above) keep
+        the parser's verdict unchanged.
+        """
+        start = getattr(rp, "start_token", None)
+        end = getattr(rp, "end_token", None)
+
+        if end and end in generated_text:
+            # The parser split on the end token. Empty content here means the
+            # model stopped right after it, not that parsing failed.
+            return reasoning or "", content or ""
+
+        if not start:
+            # Unknown token layout — keep the previous behaviour rather than
+            # guess.
+            return reasoning or "", content if content is not None else generated_text
+
+        if not (start in generated_text or (prompt or "").rstrip().endswith(start)):
+            # No end token and the block was never open: the "reasoning starts
+            # at the beginning" fallback does not apply to this completion.
+            return "", generated_text
+
+        # Block was open and the end token never arrived — reasoning ran out of
+        # budget. It is all reasoning, and there is no answer to report.
+        return reasoning or "", content or ""
+
+    def _new_stream_parser(self, request, template_kwargs):
+        """Build vLLM's per-delta parser for one streaming request.
+
+        Same construction as vLLM's OpenAI server: the request's
+        ``chat_template_kwargs`` (``enable_thinking``) set the parser's initial
+        state, and the prompt token ids passed to the first ``parse_delta``
+        tell it whether the reasoning block is open. Returns ``(None, None)``
+        when that is not possible; the caller then streams raw deltas as
+        before.
+        """
+        cls = getattr(self, "stream_parser_cls", None)
+        if cls is None:
+            return None, None
+        try:
+            tools = None
+            if request.Tools:
+                try:
+                    tools = json.loads(request.Tools) or None
+                except json.JSONDecodeError:
+                    tools = None
+            parser_request = _ParserRequest(
+                model="local",
+                messages=[{"role": "user", "content": ""}],
+                tools=tools,
+            )
+            chat_template_kwargs = {
+                k: v for k, v in (template_kwargs or {}).items()
+                if k not in ("tokenize", "add_generation_prompt", "tools")
+            }
+            parser = cls(self.tokenizer, parser_request.tools,
+                         chat_template_kwargs=chat_template_kwargs)
+            return parser, parser_request
+        except Exception as e:
+            print(f"Could not build streaming parser, streaming raw deltas: {e!r}",
+                  file=sys.stderr)
+            return None, None
+
+    @staticmethod
+    def _delta_message_to_reply(msg):
+        """vLLM ``DeltaMessage`` -> ``Reply``, or ``None`` if it carries nothing."""
+        tc_protos = []
+        for tc in (msg.tool_calls or []):
+            fn = tc.function or None
+            tc_protos.append(backend_pb2.ToolCallDelta(
+                index=tc.index,
+                id=tc.id or "",
+                name=(fn.name if fn and fn.name else "") or "",
+                arguments=(fn.arguments if fn and fn.arguments else "") or "",
+            ))
+        cd_kwargs = {}
+        if msg.content:
+            cd_kwargs["content"] = msg.content
+        if msg.reasoning:
+            cd_kwargs["reasoning_content"] = msg.reasoning
+        if tc_protos:
+            cd_kwargs["tool_calls"] = tc_protos
+        if not cd_kwargs:
+            return None
+        return backend_pb2.Reply(
+            message=bytes(msg.content or "", encoding='utf-8'),
+            chat_deltas=[backend_pb2.ChatDelta(**cd_kwargs)],
+        )
+
+    @staticmethod
+    def _unsent_remainder(sent_content, sent_reasoning, sent_tools,
+                          content, reasoning, tool_calls):
+        """After the streaming parser failed mid-stream: what is still unsent.
+
+        ``content``/``reasoning``/``tool_calls`` come from parsing the full
+        text; ``sent_tools`` maps a tool-call index to the name and arguments
+        already streamed for it. Only suffixes of what was sent are added. If
+        the full parse disagrees with what went out, nothing is guessed: the
+        field is left as streamed and the mismatch is logged.
+        """
+        def unsent(field, full, sent):
+            full = full or ""
+            if full.startswith(sent):
+                return full[len(sent):]
+            print(f"Streamed {field} does not match the final parse; "
+                  f"not sending the rest", file=sys.stderr)
+            return ""
+
+        remainder = {}
+        rest = unsent("reasoning", reasoning, sent_reasoning)
+        if rest:
+            remainder["reasoning_content"] = rest
+        if sent_tools and not tool_calls:
+            # A tool call was streamed but the full text does not parse as
+            # one: the rest of the content would be raw tool-call markup.
+            print("Streamed tool call not found in the final parse; "
+                  "not sending the rest", file=sys.stderr)
+        else:
+            rest = unsent("content", content, sent_content)
+            if rest:
+                remainder["content"] = rest
+        tc_protos = []
+        for i, (call_id, name, arguments) in enumerate(tool_calls or []):
+            sent = sent_tools.get(i)
+            if sent is None:
+                tc_protos.append(backend_pb2.ToolCallDelta(
+                    index=i, id=call_id or "", name=name or "", arguments=arguments or "",
+                ))
+                continue
+            if sent["name"] and name and sent["name"] != name:
+                print(f"Streamed tool call {i} does not match the final parse; "
+                      f"not sending the rest", file=sys.stderr)
+                continue
+            rest = unsent(f"tool call {i} arguments", arguments, sent["arguments"])
+            if rest:
+                tc_protos.append(backend_pb2.ToolCallDelta(index=i, arguments=rest))
+        if tc_protos:
+            remainder["tool_calls"] = tc_protos
+        return remainder
+
+    async def _predict(self, request, context, streaming=False):
+        # Build the sampling parameters
+        sampling_params = self._build_sampling_params(request)
 
         # Structured-output decoding: use Grammar field to pass JSON schema or BNF
         if HAS_GUIDED_DECODING and request.Grammar:
@@ -565,6 +800,9 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
 
         # Extract image paths and process images
         prompt = request.Prompt
+        # Kept in scope: the reasoning parser needs to know which chat
+        # template kwargs produced this prompt.
+        template_kwargs = {}
 
         image_paths = request.Images
         image_data = [self.load_image(img_path) for img_path in image_paths]
@@ -575,7 +813,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         # If tokenizer template is enabled and messages are provided instead of prompt, apply the tokenizer template
         if not request.Prompt and request.UseTokenizerTemplate and request.Messages:
             messages_dicts = self._messages_to_dicts(request.Messages)
-            template_kwargs = {"tokenize": False, "add_generation_prompt": True}
+            template_kwargs.update({"tokenize": False, "add_generation_prompt": True})
 
             # Pass tools for tool calling
             if request.Tools:
@@ -584,17 +822,37 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 except json.JSONDecodeError:
                     pass
 
-            # Enable thinking mode if requested
-            if request.Metadata.get("enable_thinking", "").lower() == "true":
-                template_kwargs["enable_thinking"] = True
+            _thinking = request.Metadata.get("enable_thinking", "").lower()
+            if _thinking in ("true", "false"):
+                template_kwargs["enable_thinking"] = (_thinking == "true")
 
-            try:
-                prompt = self.tokenizer.apply_chat_template(messages_dicts, **template_kwargs)
-            except TypeError:
-                # Some tokenizers don't support tools/enable_thinking kwargs — retry without them
-                prompt = self.tokenizer.apply_chat_template(
-                    messages_dicts, tokenize=False, add_generation_prompt=True
-                )
+            # vLLM substitutes multi_modal_data into the model's own media
+            # token, so the template has to be given content *parts* - string
+            # content renders a prompt with no placeholder and the media are
+            # dropped without a word (#11621).
+            prompt = None
+            media_dicts = attach_media_parts(
+                messages_dicts, len(image_data), len(video_data)
+            )
+            if media_dicts is not None:
+                try:
+                    prompt = self.tokenizer.apply_chat_template(media_dicts, **template_kwargs)
+                except Exception as e:
+                    # A text-only template cannot iterate content parts; fall
+                    # through to the text-only prompt instead of failing.
+                    print(
+                        f"chat template rejected multimodal content parts: {e!r}",
+                        file=sys.stderr,
+                    )
+
+            if prompt is None:
+                try:
+                    prompt = self.tokenizer.apply_chat_template(messages_dicts, **template_kwargs)
+                except TypeError:
+                    # Some tokenizers don't support tools/enable_thinking kwargs — retry without them
+                    prompt = self.tokenizer.apply_chat_template(
+                        messages_dicts, tokenize=False, add_generation_prompt=True
+                    )
 
         # Generate text using the LLM engine
         request_id = random_uuid()
@@ -671,12 +929,58 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 and hasattr(tp_instance, "extract_tool_calls_streaming")
             )
 
+        # With a reasoning parser, split reasoning, content and tool calls per
+        # delta, as vLLM's OpenAI server does. Without this the raw text —
+        # reasoning included — was streamed as content, and LocalAI takes the
+        # backend's ChatDeltas as they are.
+        stream_parser, parser_request = (
+            self._new_stream_parser(request, template_kwargs) if streaming else (None, None)
+        )
+        stream_parser_error = False
+        sent_content = ""
+        sent_reasoning = ""
+        sent_tools = {}  # tool-call index -> {"name", "arguments"} already streamed
+
         try:
             async for request_output in outputs:
                 iteration_text = request_output.outputs[0].text
                 last_output = request_output
 
-                if streaming:
+                if streaming and stream_parser is not None and not stream_parser_error:
+                    delta_iteration_text = iteration_text.removeprefix(generated_text)
+                    new_token_ids = list(request_output.outputs[0].token_ids)
+                    delta_token_ids = new_token_ids[len(generated_token_ids):]
+                    try:
+                        msg = stream_parser.parse_delta(
+                            delta_text=delta_iteration_text,
+                            delta_token_ids=delta_token_ids,
+                            request=parser_request,
+                            prompt_token_ids=list(request_output.prompt_token_ids or []),
+                            finished=bool(
+                                getattr(request_output, "finished", False)
+                                or getattr(request_output.outputs[0], "finish_reason", None) is not None
+                            ),
+                        )
+                    except Exception as e:
+                        print(f"Streaming parser error (sending the rest with the "
+                              f"final chunk): {e!r}", file=sys.stderr)
+                        stream_parser_error = True
+                        msg = None
+                    if msg is not None:
+                        reply = self._delta_message_to_reply(msg)
+                        if reply is not None:
+                            sent_content += msg.content or ""
+                            sent_reasoning += msg.reasoning or ""
+                            for tc in (msg.tool_calls or []):
+                                fn = tc.function or None
+                                sent = sent_tools.setdefault(tc.index, {"name": "", "arguments": ""})
+                                if fn and fn.name and not sent["name"]:
+                                    sent["name"] = fn.name  # sent once, as in OpenAI deltas
+                                sent["arguments"] += (fn.arguments if fn and fn.arguments else "") or ""
+                            yield reply
+                elif streaming and stream_parser is not None:
+                    pass  # parser failed: buffer, the final chunk carries the rest
+                elif streaming:
                     delta_iteration_text = iteration_text.removeprefix(generated_text)
                     new_token_ids = list(request_output.outputs[0].token_ids)
                     delta_token_ids = new_token_ids[len(generated_token_ids):]
@@ -750,12 +1054,16 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
 
         if self.reasoning_parser_cls:
             try:
-                rp = self.reasoning_parser_cls(self.tokenizer)
+                rp = self._new_reasoning_parser(template_kwargs)
                 r, c = rp.extract_reasoning(generated_text, request=None)
-                reasoning_content = r or ""
-                content = c if c is not None else generated_text
+                reasoning_content, content = self._split_reasoning(
+                    rp, generated_text, prompt, r, c,
+                )
             except Exception as e:
                 print(f"Reasoning parser error: {e}", file=sys.stderr)
+
+        # Content after the reasoning split, before tool-call extraction.
+        split_content = content
 
         # When (A) native streaming ran cleanly, per-delta yields above already
         # delivered everything — do NOT extract again on the full text or we'd
@@ -829,6 +1137,39 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             tool_calls=tool_calls_proto,
         )
 
+        if streaming and stream_parser is not None:
+            # Everything went out per delta; the final chunk carries only token
+            # counts and logprobs, or LocalAI would repeat answer and
+            # reasoning. If the parser failed mid-stream, send what is left.
+            remainder = {}
+            if stream_parser_error:
+                rest_content = split_content
+                rest_tool_calls = []
+                if has_tool_parser and rest_content:
+                    try:
+                        tp = tp_instance or self.tool_parser_cls(self.tokenizer)
+                        info = tp.extract_tool_calls(rest_content, request=None)
+                        if info.tools_called:
+                            rest_content = info.content or ""
+                            rest_tool_calls = [
+                                (tc.id, tc.function.name, tc.function.arguments)
+                                for tc in info.tool_calls
+                            ]
+                    except Exception as e:
+                        print(f"Tool parser error: {e}", file=sys.stderr)
+                remainder = self._unsent_remainder(
+                    sent_content, sent_reasoning, sent_tools,
+                    rest_content, reasoning_content, rest_tool_calls,
+                )
+            yield backend_pb2.Reply(
+                message=bytes(remainder.get("content", ""), encoding='utf-8'),
+                prompt_tokens=prompt_tokens,
+                tokens=completion_tokens,
+                chat_deltas=[backend_pb2.ChatDelta(**remainder)],
+                logprobs=logprobs_bytes,
+            )
+            return
+
         if streaming:
             # Final chunk with structured data.
             #
@@ -898,13 +1239,8 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             Video: The loaded video.
         """
         try:
-            timestamp = str(int(time.time() * 1000))  # Generate timestamp
-            p = os.path.join(tempfile.gettempdir(), f"vl-{timestamp}.data")
-            with open(p, "wb") as f:
-                f.write(base64.b64decode(video_path))
-            video = VideoAsset(name=p).np_ndarrays
-            os.remove(p)
-            return video
+            with materialize_base64(video_path, suffix=".data") as path:
+                return VideoAsset(name=path).np_ndarrays
         except Exception as e:
             print(f"Error loading video {video_path}: {e}", file=sys.stderr)
             return None

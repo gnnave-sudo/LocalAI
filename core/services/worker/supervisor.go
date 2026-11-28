@@ -5,16 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/gallery"
-	"github.com/mudler/LocalAI/core/services/messaging"
+	"github.com/mudler/LocalAI/core/services/workerctl"
 	grpc "github.com/mudler/LocalAI/pkg/grpc"
 	"github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/LocalAI/pkg/system"
@@ -24,9 +28,20 @@ import (
 
 // backendProcess represents a single gRPC backend process.
 type backendProcess struct {
-	proc     *process.Process
-	addr     string // gRPC address (host:port)
-	port     int
+	envVars map[string]string
+	proc    *process.Process
+	addr    string // gRPC address (host:port)
+	port    int
+	// serving marks a process that has answered a gRPC health check and is
+	// therefore actually listening on addr. It is the opening bracket of the
+	// lifecycle that stopping closes.
+	//
+	// addr is recorded when the process is spawned, but the gRPC server can
+	// take 10 to 15 seconds to bind on a slow node (see the readiness poll in
+	// startBackend), so between those two points addr refuses connections.
+	// Anything that dials held backends must wait for this flag, or a cold
+	// start reads as a dead backend.
+	serving  bool
 	stopping bool
 	// backendName is the gallery backend this process was started for (e.g.
 	// "cuda13-nvidia-l4t-arm64-longcat-video"). It is NOT derivable from the
@@ -47,6 +62,14 @@ type backendProcess struct {
 	// is exactly what stays the same across a reinstall.
 	backendDir   string
 	backendDirID os.FileInfo
+
+	// instance identifies this incarnation of the process. A port can be
+	// reused by a replacement under the same key, so an address alone does not
+	// say which process a stop meant.
+	instance string
+	// operationID is the load operation this process belongs to, empty when
+	// none (a legacy start, or a load that completed).
+	operationID string
 }
 
 const workerBackendFreeTimeout = 5 * time.Second
@@ -96,13 +119,23 @@ func (s *backendSupervisor) backendIdentity(name string) map[string]struct{} {
 // backendSupervisor manages multiple backend gRPC processes on different ports.
 // Each backend type (e.g., llama-cpp, bert-embeddings) gets its own process and port.
 type backendSupervisor struct {
+	// bindHost is the host that the backend processes listen on. It is empty for
+	// all interfaces. A worker that is reached only through its tunnel sets
+	// loopback.
+	bindHost string
+
 	cfg         *Config
 	ml          *model.ModelLoader
 	systemState *system.SystemState
 	galleries   []config.Gallery
 	nodeID      string
-	nats        messaging.MessagingClient
 	sigCh       chan<- os.Signal // send shutdown signal instead of os.Exit
+
+	// installFn and upgradeFn are the installers serveInstall and serveUpgrade
+	// run. nil means installBackend and upgradeBackend; specs set them to drive
+	// the verbs without a gallery.
+	installFn func(req workerctl.BackendInstallRequest, force bool, downloadCb func(file, current, total string, percentage float64)) (string, error)
+	upgradeFn func(req workerctl.BackendUpgradeRequest, downloadCb func(file, current, total string, percentage float64)) (upgradeOutcome, error)
 
 	mu        sync.Mutex
 	processes map[string]*backendProcess // key: backend name
@@ -133,7 +166,45 @@ type backendSupervisor struct {
 	// the same not-yet-cached backend) are serialized here so the gallery
 	// download path doesn't race itself on the same directory.
 	backendLocks map[string]*sync.Mutex
+
+	// installSlotLocks serializes installs for a process key, even when their
+	// backend names (and therefore artifact locks) differ. Worker-local only.
+	installSlotLocks map[string]*sync.Mutex
+
+	// operations are the loads the watchdog bounds, by operation id. Guarded by
+	// mu. See operations.go.
+	operations map[string]*loadOperation
+	// ledger records started backends for the orphan sweep. nil in tests.
+	ledger *processLedger
+	// opKillTTL, opTick and readyFn are overridden only by tests; zero or nil
+	// means the defaults.
+	opKillTTL time.Duration
+	opTick    time.Duration
+	readyFn   func(addr string) bool
+	// startTimeout bounds the readiness wait of startBackend. Overridden only
+	// by tests; zero means defaultStartTimeout.
+	startTimeout time.Duration
+	// shuttingDown is set when the worker starts to shut down: it refuses new
+	// installs and upgrades from then on. See shutdown.go.
+	shuttingDown atomic.Bool
+	// stoppingWait bounds how long a stop request waits for a process that
+	// another stop is already ending. Overridden only by tests; zero means
+	// defaultStoppingWait.
+	stoppingWait time.Duration
+	// loads counts the installs registered by beginLoad that have not
+	// returned: a shutdown waits for them (abortLoadOperations).
+	loads sync.WaitGroup
+	// loadCtx is the context of the downloads of loads, cancelled when the
+	// shutdown starts. See loadContext.
+	loadCtxOnce sync.Once
+	loadCtx     context.Context
+	cancelLoads context.CancelFunc
 }
+
+// defaultStartTimeout is how long startBackend waits for a new process to
+// answer a health check. Slow nodes (Jetson Orin doing first-boot CUDA init,
+// large CGO libs) can take 10-15 s before the gRPC port accepts connections.
+const defaultStartTimeout = 30 * time.Second
 
 // defaultPortQuarantine is how long a released gRPC port waits before it can be
 // re-bound by another backend.
@@ -306,6 +377,59 @@ func (s *backendSupervisor) allocatePort(key string) (int, error) {
 		ErrNoFreePort, minPort, maxPort, len(s.processes), len(s.quarantinedPorts))
 }
 
+// allocateFreePort is allocatePort that also checks the port is free on the
+// host. A restarted worker can be handed a port that an orphan of its
+// predecessor still holds. The readiness poll would connect to that orphan and
+// report a backend that is not the one it started, so a busy port is set aside
+// and the next one is tried. Callers must hold s.mu.
+func (s *backendSupervisor) allocateFreePort(key string) (int, error) {
+	var busy []int
+	defer func() {
+		for _, p := range busy {
+			// Back to the allocator after the quarantine, once nothing holds it.
+			s.releasePort(p)
+		}
+	}()
+	for range 64 {
+		port, err := s.allocatePort(key)
+		if err != nil {
+			return 0, err
+		}
+		if portIsFree(port) {
+			return port, nil
+		}
+		xlog.Warn("A gRPC port is already in use on this host; skipping it", "backend", key, "port", port)
+		busy = append(busy, port)
+	}
+	return 0, fmt.Errorf("%w: every port tried was already in use", ErrNoFreePort)
+}
+
+// backendBindHost returns the host that a backend process listens on.
+func (s *backendSupervisor) backendBindHost() string {
+	if s.bindHost == "" {
+		return "0.0.0.0"
+	}
+	return s.bindHost
+}
+
+// portIsFree reports whether nothing listens on port on this host. Two checks,
+// because neither is enough everywhere. A connect to loopback finds a listener
+// bound to a specific address, which a bind of the wildcard address can miss on
+// BSD and macOS (the listener sets SO_REUSEADDR). A bind of the wildcard address
+// finds one that does not answer a connect.
+func portIsFree(port int) bool {
+	if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		return false
+	}
+	lis, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
+	if err != nil {
+		return false
+	}
+	_ = lis.Close()
+	return true
+}
+
 // sweepAffinity drops claims whose window has lapsed, so their ports become
 // ordinary free ports again. Swept lazily on allocation for the same reason as
 // sweepQuarantine: the only observer is allocation itself, so a timer goroutine
@@ -415,7 +539,16 @@ func (s *backendSupervisor) releasePort(port int) {
 // `backend` is the process key (modelID#replica); `backendName` is the gallery
 // backend it was started from, recorded so delete/stop can find this process
 // by backend name later.
-func (s *backendSupervisor) startBackend(backend, backendName, backendPath string) (string, error) {
+func (s *backendSupervisor) startBackend(backend, backendName, backendPath string, env ...map[string]string) (string, error) {
+	var snapshot map[string]string
+	if len(env) > 0 {
+		snapshot = maps.Clone(env[0])
+	}
+	if !s.processMatchesEnv(backend, snapshot) {
+		if err := s.stopBackendExact(backend, false); err != nil {
+			return "", err
+		}
+	}
 	// Mirrors the working directory pkg/model.startProcess hands the child.
 	backendDir := filepath.Dir(backendPath)
 
@@ -439,7 +572,7 @@ func (s *backendSupervisor) startBackend(backend, backendName, backendPath strin
 			s.mu.Unlock()
 			return "", fmt.Errorf("backend %s is stopping", backend)
 		}
-		if bp.proc != nil && bp.proc.IsAlive() {
+		if bp.proc != nil && model.ProcessAlive(bp.proc) {
 			s.mu.Unlock()
 			return bp.addr, nil
 		}
@@ -447,15 +580,22 @@ func (s *backendSupervisor) startBackend(backend, backendName, backendPath strin
 		s.reapDeadProcess(backend, bp)
 	}
 
-	port, err := s.allocatePort(backend)
+	// A shutdown has aborted the loads it saw. A process started now would
+	// outlive them: the worker already told the frontend its loads ended.
+	if s.shuttingDown.Load() {
+		s.mu.Unlock()
+		return "", errWorkerShuttingDown
+	}
+
+	port, err := s.allocateFreePort(backend)
 	if err != nil {
 		s.mu.Unlock()
 		return "", fmt.Errorf("allocating gRPC port for backend %s: %w", backend, err)
 	}
-	bindAddr := fmt.Sprintf("0.0.0.0:%d", port)
+	bindAddr := net.JoinHostPort(s.backendBindHost(), strconv.Itoa(port))
 	clientAddr := fmt.Sprintf("127.0.0.1:%d", port)
 
-	proc, err := s.ml.StartProcess(backendPath, backend, bindAddr)
+	proc, err := s.ml.StartProcess(backendPath, backend, bindAddr, snapshot)
 	if err != nil {
 		s.releasePortForKey(backend, port)
 		s.mu.Unlock()
@@ -475,12 +615,17 @@ func (s *backendSupervisor) startBackend(backend, backendName, backendPath strin
 	}
 
 	s.processes[backend] = &backendProcess{
+		envVars:      maps.Clone(snapshot),
 		proc:         proc,
 		addr:         clientAddr,
 		port:         port,
 		backendName:  backendName,
 		backendDir:   backendDir,
 		backendDirID: dirInfo,
+		instance:     uuid.NewString(),
+	}
+	if pid, convErr := strconv.Atoi(proc.CurrentPID()); convErr == nil {
+		s.ledger.add(backend, pid)
 	}
 	xlog.Info("Backend process started", "backend", backend, "addr", clientAddr)
 
@@ -495,23 +640,31 @@ func (s *backendSupervisor) startBackend(backend, backendName, backendPath strin
 	// 4s window made the worker reply Success on a not-yet-listening port,
 	// which manifested upstream as "connect: connection refused" on the
 	// frontend's first LoadModel dial.
-	client := grpc.NewClientWithToken(clientAddr, false, nil, false, s.cfg.RegistrationToken)
-	const (
-		readinessPollInterval = 200 * time.Millisecond
-		readinessTimeout      = 30 * time.Second
-	)
+	client := grpc.NewClientWithToken(clientAddr, false, nil, false, s.cfg.dataToken)
+	defer grpc.CloseBackend(client)
+	const readinessPollInterval = 200 * time.Millisecond
+	readinessTimeout := s.startTimeout
+	if readinessTimeout <= 0 {
+		readinessTimeout = defaultStartTimeout
+	}
 	deadline := time.Now().Add(readinessTimeout)
 	var lastHealthErr error
 	for time.Now().Before(deadline) {
 		time.Sleep(readinessPollInterval)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		ok, healthErr := client.HealthCheck(ctx)
+		// An answer only counts when the process this worker started is still
+		// alive. A child that lost the bind to an orphan exits at once, and the
+		// orphan's answer is not its own.
+		if ok && !model.ProcessAlive(proc) {
+			ok = false
+		}
 		if ok {
 			cancel()
 			// Verify the process wasn't stopped/replaced while health-checking.
 			// A stopping entry remains in the map until process termination so its
 			// port stays reserved, but it must not be advertised as ready.
-			if !s.backendStartStillValid(backend, bp) {
+			if !s.markBackendServing(backend, bp) {
 				return "", fmt.Errorf("backend %s was stopped during startup", backend)
 			}
 			xlog.Debug("Backend gRPC server is ready", "backend", backend, "addr", clientAddr)
@@ -523,11 +676,11 @@ func (s *backendSupervisor) startBackend(backend, backendName, backendPath strin
 		cancel()
 
 		// Check if the process died (e.g. OOM, CUDA error, missing libs)
-		if !proc.IsAlive() {
+		if !model.ProcessAlive(proc) {
 			stderrTail := readLastLinesFromFile(proc.StderrPath(), 20)
 			xlog.Warn("Backend process died during startup", "backend", backend, "healthError", lastHealthErr, "stderr", stderrTail)
 			s.releaseBackendStart(backend, bp)
-			return "", fmt.Errorf("backend process %s died during startup. Last stderr:\n%s", backend, stderrTail)
+			return "", &workerStartError{reason: fmt.Sprintf("backend process %s died during startup", backend), output: stderrTail}
 		}
 	}
 
@@ -542,17 +695,43 @@ func (s *backendSupervisor) startBackend(backend, backendName, backendPath strin
 		xlog.Warn("Failed to stop unready backend process", "backend", backend, "error", killErr)
 	}
 	s.releaseBackendStart(backend, bp)
-	return "", fmt.Errorf("backend %s did not become ready within %s. Last stderr:\n%s", backend, readinessTimeout, stderrTail)
+	return "", &workerStartError{reason: fmt.Sprintf("backend %s did not become ready within %s", backend, readinessTimeout), output: stderrTail}
 }
 
-// backendStartStillValid verifies that a successful readiness probe still
-// belongs to the active startup attempt. Stop keeps an entry tracked while it
-// terminates, so pointer identity alone is not enough.
-func (s *backendSupervisor) backendStartStillValid(key string, bp *backendProcess) bool {
+// workerStartError is a backend process that did not become ready: it died,
+// or it did not answer a health check in time. output is the end of its
+// stderr, kept apart so an upgrade can report it as the cause.
+type workerStartError struct {
+	reason string
+	output string
+}
+
+// Error is the reason, then the output when the process wrote any: an empty
+// "Last stderr:" label read as a cause that was lost.
+func (e *workerStartError) Error() string {
+	if strings.TrimSpace(e.output) == "" {
+		return e.reason
+	}
+	return e.reason + ". Last stderr:\n" + e.output
+}
+
+// markBackendServing verifies that a successful readiness probe still belongs
+// to the active startup attempt and, when it does, records the process as
+// serving. Stop keeps an entry tracked while it terminates, so pointer
+// identity alone is not enough.
+//
+// The check and the mark share one lock hold on purpose: serving is what
+// LoadedBackendAddresses dials, so it must only ever be set on the entry this
+// key currently owns and only once that entry has answered a health check.
+func (s *backendSupervisor) markBackendServing(key string, bp *backendProcess) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current, exists := s.processes[key]
-	return exists && current == bp && !current.stopping
+	if !exists || current != bp || current.stopping {
+		return false
+	}
+	current.serving = true
+	return true
 }
 
 // reapDeadProcess drops the bookkeeping for a process that exited without
@@ -575,9 +754,11 @@ func (s *backendSupervisor) backendStartStillValid(key string, bp *backendProces
 func (s *backendSupervisor) reapDeadProcess(key string, bp *backendProcess) {
 	xlog.Warn("Backend process died unexpectedly, restarting", "backend", key)
 	delete(s.processes, key)
+	s.ledger.remove(key)
 	if bp == nil {
 		return
 	}
+	s.cleanupProcessRuntime(bp.proc)
 	if bp.port <= 0 {
 		xlog.Error("Cannot recycle backend port: dead process has invalid recorded port", "backend", key, "addr", bp.addr, "port", bp.port)
 		return
@@ -595,6 +776,8 @@ func (s *backendSupervisor) releaseBackendStart(key string, bp *backendProcess) 
 		return
 	}
 	delete(s.processes, key)
+	s.ledger.remove(key)
+	s.cleanupProcessRuntime(bp.proc)
 	if bp.port <= 0 {
 		xlog.Error("Cannot recycle backend port: startup has invalid recorded port", "backend", key, "addr", bp.addr, "port", bp.port)
 		return
@@ -824,23 +1007,136 @@ func (s *backendSupervisor) stopBackendExact(key string, force bool) error {
 	if bp == nil {
 		return nil
 	}
+	return s.finishStopping(key, bp, force)
+}
 
+// stopBackendExactBP stops exactly bp, and only if it is still the process the
+// supervisor holds under key. The watchdog uses it: it chose its victim earlier
+// and the key may have been reused since.
+func (s *backendSupervisor) stopBackendExactBP(key string, bp *backendProcess, force bool) error {
+	s.mu.Lock()
+	current, ok := s.processes[key]
+	if !ok || current != bp || bp.proc == nil || bp.stopping {
+		s.mu.Unlock()
+		return nil
+	}
+	bp.stopping = true
+	s.mu.Unlock()
+	return s.finishStopping(key, bp, force)
+}
+
+func (s *backendSupervisor) finishStopping(key string, bp *backendProcess, force bool) error {
 	if !force {
-		client := grpc.NewClientWithToken(bp.addr, false, nil, false, s.cfg.RegistrationToken)
+		client := grpc.NewClientWithToken(bp.addr, false, nil, false, s.cfg.dataToken)
 		freeCtx, cancel := context.WithTimeout(context.Background(), workerBackendFreeTimeout)
 		xlog.Debug("Calling bounded Free() before stopping backend", "backend", key, "timeout", workerBackendFreeTimeout)
 		if err := client.Free(freeCtx); err != nil {
 			xlog.Warn("Free() failed (best-effort)", "backend", key, "error", err)
 		}
 		cancel()
+		grpc.CloseBackend(client)
 	}
 
 	xlog.Info("Stopping backend process", "backend", key, "addr", bp.addr, "force", force, "backendName", bp.backendName)
+	s.ml.NoteIntentionalStop(bp.proc)
 	stopErr := bp.proc.Stop()
 	if stopErr != nil {
 		xlog.Error("Error stopping backend process", "backend", key, "error", stopErr)
 	}
 	return s.finishBackendStop(key, bp, stopErr)
+}
+
+// stopModelExact implements the acknowledged controller-to-worker stop path.
+// The address check and stopping reservation are one critical section so a
+// stale controller request can never stop a replacement under the same key.
+func (s *backendSupervisor) stopModelExact(req workerctl.ModelStopRequest) workerctl.ModelStopReply {
+	reply := workerctl.ModelStopReply{ProcessKey: req.ProcessKey}
+
+	s.mu.Lock()
+	bp, ok := s.processes[req.ProcessKey]
+	if !ok || bp.proc == nil {
+		if op, known := s.operations[req.OperationID]; known && req.OperationID != "" {
+			op.expired = true
+			delete(s.operations, req.OperationID)
+		}
+		s.mu.Unlock()
+		reply.Terminated = true
+		return reply
+	}
+	reply.Matched = true
+	reply.Address = bp.addr
+	// A stop of a load operation may omit the address: the controller learns it
+	// only after the install replies. The operation, process key and instance
+	// checks below then carry the identity.
+	if !s.namesProcess(bp, req.ExpectedAddress) && !(req.OperationID != "" && req.ExpectedAddress == "") {
+		s.mu.Unlock()
+		reply.Error = fmt.Sprintf("address mismatch for process %s: recorded %q, expected %q", req.ProcessKey, bp.addr, req.ExpectedAddress)
+		return reply
+	}
+	if bp.stopping {
+		s.mu.Unlock()
+		// Another stop (the watchdog, a shutdown, an unload) is ending the
+		// process. The caller asked for the same end: wait for it, and
+		// acknowledge once the process exited, so a load job is released at
+		// once instead of after its stop window.
+		if s.waitStopped(bp) {
+			s.forgetOperation(req.OperationID)
+			reply.Terminated = true
+			return reply
+		}
+		reply.Error = fmt.Sprintf("process %s is already stopping", req.ProcessKey)
+		return reply
+	}
+	if req.OperationID != "" {
+		if err := s.checkOperationTarget(req, bp); err != nil {
+			s.mu.Unlock()
+			reply.Error = err.Error()
+			return reply
+		}
+	} else if req.ProcessInstance != "" && bp.instance != req.ProcessInstance {
+		s.mu.Unlock()
+		reply.Error = fmt.Sprintf("process instance mismatch for %s", req.ProcessKey)
+		return reply
+	}
+	bp.stopping = true
+	s.mu.Unlock()
+
+	if !req.Force {
+		client := grpc.NewClientWithToken(bp.addr, false, nil, false, s.cfg.dataToken)
+		freeCtx, cancel := context.WithTimeout(context.Background(), workerBackendFreeTimeout)
+		freeErr := client.Free(freeCtx)
+		cancel()
+		grpc.CloseBackend(client)
+		if freeErr != nil {
+			reply.Error = fmt.Sprintf("freeing process %s: %v", req.ProcessKey, freeErr)
+		} else {
+			reply.Freed = true
+		}
+	}
+
+	s.ml.NoteIntentionalStop(bp.proc)
+	stopErr := bp.proc.Stop()
+	if stopErr == nil {
+		<-bp.proc.Done()
+	}
+	if err := s.finishBackendStop(req.ProcessKey, bp, stopErr); err != nil {
+		if reply.Error != "" {
+			reply.Error += "; " + err.Error()
+		} else {
+			reply.Error = err.Error()
+		}
+		return reply
+	}
+	if req.OperationID != "" {
+		s.mu.Lock()
+		if op, known := s.operations[req.OperationID]; known {
+			op.expired = true
+			delete(s.operations, req.OperationID)
+		}
+		s.mu.Unlock()
+	}
+	reply.Terminated = true
+	return reply
 }
 
 // beginBackendStop reserves both the process entry and its port while network
@@ -867,11 +1163,13 @@ func (s *backendSupervisor) finishBackendStop(key string, bp *backendProcess, st
 	if current, exists := s.processes[key]; !exists || current != bp {
 		return nil
 	}
-	if stopErr != nil && bp.proc.IsAlive() {
+	if stopErr != nil && model.ProcessAlive(bp.proc) {
 		bp.stopping = false
 		return fmt.Errorf("stopping backend process %s: %w", key, stopErr)
 	}
 	delete(s.processes, key)
+	s.ledger.remove(key)
+	s.cleanupProcessRuntime(bp.proc)
 	if bp.port <= 0 {
 		xlog.Error("Cannot recycle backend port: process has invalid recorded port", "backend", key, "addr", bp.addr, "port", bp.port)
 		return nil
@@ -880,8 +1178,18 @@ func (s *backendSupervisor) finishBackendStop(key string, bp *backendProcess, st
 	return nil
 }
 
-// stopAllBackends stops all running backend processes.
-func (s *backendSupervisor) stopAllBackends(force bool) {
+func (s *backendSupervisor) cleanupProcessRuntime(proc *process.Process) {
+	// Some focused supervisor tests provide synthetic process handles without a
+	// ModelLoader. Production processes always come from s.ml.StartProcess.
+	if s.ml != nil {
+		s.ml.CleanupProcessRuntime(proc)
+	}
+}
+
+// stopAllBackends stops all running backend processes and returns the process
+// keys it attempted, so a caller answering a backend.stop request can report
+// what it acted on.
+func (s *backendSupervisor) stopAllBackends(force bool) []string {
 	s.mu.Lock()
 	backends := slices.Collect(maps.Keys(s.processes))
 	s.mu.Unlock()
@@ -889,6 +1197,7 @@ func (s *backendSupervisor) stopAllBackends(force bool) {
 	for _, b := range backends {
 		s.stopBackend(b, force)
 	}
+	return backends
 }
 
 // isRunning returns whether at least one backend process matching the given
@@ -908,7 +1217,7 @@ func (s *backendSupervisor) isRunning(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, key := range keys {
-		if bp, ok := s.processes[key]; ok && bp.proc != nil && bp.proc.IsAlive() {
+		if bp, ok := s.processes[key]; ok && bp.proc != nil && model.ProcessAlive(bp.proc) {
 			return true
 		}
 	}
@@ -923,4 +1232,39 @@ func (s *backendSupervisor) getAddr(backend string) string {
 		return bp.addr
 	}
 	return ""
+}
+
+// LoadedBackendAddresses returns the gRPC addresses of the backend processes
+// this worker is currently serving, for the /readyz data-path probe to dial.
+//
+// Only the middle of the lifecycle counts. A process is skipped until it has
+// answered a health check, because addr is recorded at spawn time and refuses
+// connections until the gRPC server binds, which takes 10 to 15 seconds on a
+// slow node. It is skipped again once stopping is set. Reporting either end
+// would make a routine cold start or shutdown read as a data-path fault, and a
+// Kubernetes readinessProbe would pull the worker out of rotation for it.
+func (s *backendSupervisor) LoadedBackendAddresses() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	addrs := make([]string, 0, len(s.processes))
+	for _, bp := range s.processes {
+		if bp == nil || !bp.serving || bp.stopping || bp.addr == "" {
+			continue
+		}
+		addrs = append(addrs, bp.addr)
+	}
+	return addrs
+}
+
+// An absent snapshot retains old-controller reuse semantics. An explicit
+// empty snapshot must still restart a slot that carries removed overrides.
+func (s *backendSupervisor) processMatchesEnv(key string, env map[string]string) bool {
+	if env == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bp := s.processes[key]
+	return bp == nil || maps.Equal(bp.envVars, env)
 }

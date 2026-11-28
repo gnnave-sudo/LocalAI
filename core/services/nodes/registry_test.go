@@ -2,6 +2,7 @@ package nodes
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"time"
 
@@ -40,6 +41,20 @@ var _ = Describe("NodeRegistry", func() {
 	}
 
 	Describe("Register", func() {
+		It("persists CPU telemetry and clamps utilization", func() {
+			node := makeNode("cpu-worker", "10.0.0.3:50051", 0)
+			node.CPULogicalCores = 16
+			node.CPUUsagePercent = 140
+			node.CPULoad1 = 2.75
+
+			Expect(registry.Register(context.Background(), node, true)).To(Succeed())
+			fetched, err := registry.GetByName(context.Background(), "cpu-worker")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fetched.CPULogicalCores).To(Equal(uint64(16)))
+			Expect(fetched.CPUUsagePercent).To(Equal(float64(100)))
+			Expect(fetched.CPULoad1).To(Equal(2.75))
+		})
+
 		It("sets StatusPending when autoApprove is false", func() {
 			node := makeNode("worker-1", "10.0.0.1:50051", 8_000_000_000)
 			Expect(registry.Register(context.Background(), node, false)).To(Succeed())
@@ -58,6 +73,21 @@ var _ = Describe("NodeRegistry", func() {
 	})
 
 	Describe("Re-registration", func() {
+		It("persists CPU utilization clamped to zero", func() {
+			first := makeNode("cpu-reregister", "10.0.0.8:50051", 0)
+			first.CPUUsagePercent = 65
+			Expect(registry.Register(context.Background(), first, true)).To(Succeed())
+
+			second := makeNode("cpu-reregister", "10.0.0.8:50051", 0)
+			second.CPULogicalCores = 16
+			second.CPUUsagePercent = -5
+			Expect(registry.Register(context.Background(), second, true)).To(Succeed())
+
+			fetched, err := registry.GetByName(context.Background(), "cpu-reregister")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fetched.CPUUsagePercent).To(Equal(float64(0)))
+		})
+
 		It("keeps a pending node pending on re-register with autoApprove=false", func() {
 			node := makeNode("re-pending", "10.0.0.3:50051", 4_000_000_000)
 			Expect(registry.Register(context.Background(), node, false)).To(Succeed())
@@ -577,6 +607,63 @@ var _ = Describe("NodeRegistry", func() {
 		})
 	})
 
+	Describe("Conditional lifecycle transitions", func() {
+		It("accepts healthy to draining to healthy transitions", func() {
+			node := makeNode("conditional-roundtrip", "10.0.0.61:50051", 8_000_000_000)
+			Expect(registry.Register(context.Background(), node, true)).To(Succeed())
+
+			Expect(registry.MarkDraining(context.Background(), node.ID)).To(Succeed())
+			fetched, err := registry.Get(context.Background(), node.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fetched.Status).To(Equal(StatusDraining))
+
+			Expect(registry.ResumeNode(context.Background(), node.ID)).To(Succeed())
+			fetched, err = registry.Get(context.Background(), node.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fetched.Status).To(Equal(StatusHealthy))
+		})
+
+		It("rejects pending drain and resume without changing status", func() {
+			node := makeNode("conditional-pending", "10.0.0.62:50051", 8_000_000_000)
+			Expect(registry.Register(context.Background(), node, false)).To(Succeed())
+
+			Expect(errors.Is(registry.MarkDraining(context.Background(), node.ID), ErrNodeStatusConflict)).To(BeTrue())
+			Expect(errors.Is(registry.ResumeNode(context.Background(), node.ID), ErrNodeStatusConflict)).To(BeTrue())
+			fetched, err := registry.Get(context.Background(), node.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fetched.Status).To(Equal(StatusPending))
+		})
+
+		It("reports a missing node and drains a node that became unhealthy at once", func() {
+			err := registry.MarkDraining(context.Background(), "missing")
+			Expect(errors.Is(err, ErrNodeNotFound)).To(BeTrue())
+
+			node := makeNode("conditional-mismatch", "10.0.0.63:50051", 8_000_000_000)
+			Expect(registry.Register(context.Background(), node, true)).To(Succeed())
+			Expect(registry.SetNodeModel(context.Background(), node.ID, "race-model", 0, "loaded", node.Address, 0)).To(Succeed())
+			before, err := registry.Get(context.Background(), node.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(before.Status).To(Equal(StatusHealthy))
+			removedHooks := 0
+			registry.AddReplicaRemovedHook(func(string, string, int) { removedHooks++ })
+
+			// A health update lands after the caller observed healthy. The node
+			// is not reachable any more, so the drain removes its replicas at
+			// once instead of waiting for them.
+			Expect(registry.MarkUnhealthy(context.Background(), node.ID)).To(Succeed())
+
+			err = registry.MarkDraining(context.Background(), node.ID)
+			Expect(err).ToNot(HaveOccurred())
+			fetched, getErr := registry.Get(context.Background(), node.ID)
+			Expect(getErr).ToNot(HaveOccurred())
+			Expect(fetched.Status).To(Equal(StatusDraining))
+			models, modelsErr := registry.GetNodeModels(context.Background(), node.ID)
+			Expect(modelsErr).ToNot(HaveOccurred())
+			Expect(models).To(BeEmpty())
+			Expect(removedHooks).To(Equal(1))
+		})
+	})
+
 	Describe("NodeLabel CRUD", func() {
 		It("sets and retrieves labels for a node", func() {
 			node := makeNode("label-node", "10.0.0.70:50051", 8_000_000_000)
@@ -675,6 +762,32 @@ var _ = Describe("NodeRegistry", func() {
 		It("returns an error for an unknown node", func() {
 			_, err := registry.GetWithExtras(context.Background(), "does-not-exist")
 			Expect(err).To(HaveOccurred())
+		})
+	})
+
+	Describe("LabelValuesOfHealthy", func() {
+		It("returns the distinct values of a label on the healthy nodes of one type that match the selector", func() {
+			ctx := context.Background()
+			add := func(name, nodeType string, labels map[string]string) *BackendNode {
+				GinkgoHelper()
+				n := makeNode(name, "", 0)
+				n.NodeType = nodeType
+				Expect(registry.Register(ctx, n, true)).To(Succeed())
+				Expect(registry.SetNodeLabels(ctx, n.ID, labels)).To(Succeed())
+				return n
+			}
+			add("lv-a", NodeTypeAgent, map[string]string{"role": "w", "inst": "r1"})
+			add("lv-b", NodeTypeAgent, map[string]string{"role": "w", "inst": "r1"})
+			add("lv-c", NodeTypeAgent, map[string]string{"role": "w", "inst": "r2"})
+			add("lv-d", NodeTypeAgent, map[string]string{"role": "other", "inst": "r3"})
+			add("lv-e", NodeTypeBackend, map[string]string{"role": "w", "inst": "r4"})
+			add("lv-f", NodeTypeAgent, map[string]string{"role": "w", "inst": ""})
+			off := add("lv-g", NodeTypeAgent, map[string]string{"role": "w", "inst": "r5"})
+			Expect(registry.MarkOffline(ctx, off.ID)).To(Succeed())
+
+			values, err := registry.LabelValuesOfHealthy(ctx, NodeTypeAgent, map[string]string{"role": "w"}, "inst")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(values).To(ConsistOf("r1", "r2"))
 		})
 	})
 
@@ -1520,6 +1633,254 @@ var _ = Describe("NodeRegistry", func() {
 			Expect(err).To(HaveOccurred())
 		})
 	})
+
+	Describe("model config revisions", func() {
+		It("rejects empty model names and required revisions without writing state", func() {
+			ctx := context.Background()
+			node := makeNode("revision-validation", "10.0.2.9:50051", 8_000_000_000)
+			Expect(registry.Register(ctx, node, true)).To(Succeed())
+
+			_, err := registry.AdvanceModelConfigRevision(ctx, "", "rev-1")
+			Expect(err).To(HaveOccurred())
+			_, err = registry.AdvanceModelConfigRevision(ctx, "model", "")
+			Expect(err).To(HaveOccurred())
+			Expect(registry.SetNodeModelRevision(ctx, node.ID, "model", 0, "loaded", node.Address, 0, "", "hash")).To(HaveOccurred())
+			Expect(registry.SetNodeModelLoadInfoRevision(ctx, node.ID, "model", 0, "llama-cpp", "", []byte("opts"))).To(HaveOccurred())
+			Expect(registry.UpsertModelLoadInfoRevision(ctx, "model", "llama-cpp", "", []byte("opts"))).To(HaveOccurred())
+			_, err = registry.GetModelConfigRevision(ctx, "model")
+			Expect(err).To(MatchError(gorm.ErrRecordNotFound))
+		})
+
+		It("returns no quarantined rows when advancing the revision rolls back", func() {
+			ctx := context.Background()
+			node := makeNode("revision-rollback", "10.0.2.10:50051", 8_000_000_000)
+			Expect(registry.Register(ctx, node, true)).To(Succeed())
+			Expect(registry.AdvanceModelConfigRevision(ctx, "rollback-model", "rev-1")).To(BeEmpty())
+			Expect(registry.SetNodeModelRevision(ctx, node.ID, "rollback-model", 0, "loaded", node.Address, 0, "rev-1", "hash-1")).To(Succeed())
+			Expect(registry.UpsertModelLoadInfoRevision(ctx, "rollback-model", "llama-cpp", "rev-1", []byte("opts-1"))).To(Succeed())
+
+			callbackName := "test:fail-model-load-info-delete"
+			Expect(db.Callback().Delete().Before("gorm:delete").Register(callbackName, func(tx *gorm.DB) {
+				if tx.Statement.Table == "model_load_infos" {
+					_ = tx.AddError(errors.New("injected delete failure"))
+				}
+			})).To(Succeed())
+			DeferCleanup(func() { Expect(db.Callback().Delete().Remove(callbackName)).To(Succeed()) })
+
+			quarantined, err := registry.AdvanceModelConfigRevision(ctx, "rollback-model", "rev-2")
+			Expect(err).To(MatchError("injected delete failure"))
+			Expect(quarantined).To(BeEmpty(), "rolled-back rows must never escape as cleanup work")
+			Expect(registry.GetModelConfigRevision(ctx, "rollback-model")).To(Equal("rev-1"))
+			persisted, err := registry.GetNodeModel(ctx, node.ID, "rollback-model", 0)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(persisted.State).To(Equal("loaded"))
+		})
+
+		It("rolls back both rename identities when the second transition fails", func() {
+			ctx := context.Background()
+			node := makeNode("revision-rename-rollback", "10.0.2.15:50051", 8_000_000_000)
+			Expect(registry.Register(ctx, node, true)).To(Succeed())
+			Expect(registry.AdvanceModelConfigRevision(ctx, "old-name", "rev-1")).To(BeEmpty())
+			Expect(registry.SetNodeModelRevision(ctx, node.ID, "old-name", 0, "loaded", node.Address, 0, "rev-1", "hash-1")).To(Succeed())
+
+			callbackName := "test:fail-second-rename-revision"
+			Expect(db.Callback().Create().Before("gorm:create").Register(callbackName, func(tx *gorm.DB) {
+				if state, ok := tx.Statement.Dest.(*ModelConfigState); ok && state.ModelName == "new-name" {
+					_ = tx.AddError(errors.New("injected second transition failure"))
+				}
+			})).To(Succeed())
+			DeferCleanup(func() { Expect(db.Callback().Create().Remove(callbackName)).To(Succeed()) })
+
+			quarantined, err := registry.AdvanceModelConfigRevisions(ctx, []ModelConfigRevisionTransition{
+				{ModelName: "old-name", ConfigRevision: "rev-2"},
+				{ModelName: "new-name", ConfigRevision: "rev-2"},
+			})
+			Expect(err).To(MatchError("injected second transition failure"))
+			Expect(quarantined).To(BeEmpty())
+			Expect(registry.GetModelConfigRevision(ctx, "old-name")).To(Equal("rev-1"))
+			_, err = registry.GetModelConfigRevision(ctx, "new-name")
+			Expect(err).To(MatchError(gorm.ErrRecordNotFound))
+			persisted, err := registry.GetNodeModel(ctx, node.ID, "old-name", 0)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(persisted.State).To(Equal("loaded"))
+		})
+
+		It("excludes empty, mismatched, and unloading replicas from routing and statistics", func() {
+			ctx := context.Background()
+			matching := makeNode("revision-current", "10.0.2.11:50051", 8_000_000_000)
+			empty := makeNode("revision-empty", "10.0.2.12:50051", 8_000_000_000)
+			mismatched := makeNode("revision-mismatch", "10.0.2.13:50051", 8_000_000_000)
+			unloading := makeNode("revision-unloading", "10.0.2.14:50051", 8_000_000_000)
+			for _, node := range []*BackendNode{matching, empty, mismatched, unloading} {
+				Expect(registry.Register(ctx, node, true)).To(Succeed())
+			}
+			Expect(registry.AdvanceModelConfigRevision(ctx, "filtered-model", "rev-2")).To(BeEmpty())
+			Expect(registry.SetNodeModelRevision(ctx, matching.ID, "filtered-model", 0, "loaded", matching.Address, 3, "rev-2", "hash-2")).To(Succeed())
+			Expect(db.Create(&NodeModel{ID: "empty-revision", NodeID: empty.ID, ModelName: "filtered-model", State: "loaded", InFlight: 5}).Error).ToNot(HaveOccurred())
+			Expect(registry.SetNodeModelRevision(ctx, mismatched.ID, "filtered-model", 0, "loaded", mismatched.Address, 7, "rev-1", "hash-1")).To(MatchError(ErrStaleModelConfigRevision))
+			Expect(db.Create(&NodeModel{ID: "mismatched-revision", NodeID: mismatched.ID, ModelName: "filtered-model", State: "loaded", InFlight: 7, ConfigRevision: "rev-1"}).Error).ToNot(HaveOccurred())
+			Expect(registry.SetNodeModelRevision(ctx, unloading.ID, "filtered-model", 0, "unloading", unloading.Address, 11, "rev-2", "hash-2")).To(Succeed())
+
+			picked, _, err := registry.FindAndLockNodeWithModel(ctx, "filtered-model", nil, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(picked.ID).To(Equal(matching.ID))
+
+			stats, err := registry.LoadedReplicaStats(ctx, "filtered-model", nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(stats).To(HaveLen(1))
+			Expect(stats[0].NodeID).To(Equal(matching.ID))
+
+			count, err := registry.CountLoadedReplicas(ctx, "filtered-model")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(count).To(Equal(int64(1)))
+
+			nodes, err := registry.ListWithExtras(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			byID := make(map[string]NodeWithExtras, len(nodes))
+			for _, node := range nodes {
+				byID[node.ID] = node
+			}
+			Expect(byID[matching.ID].ModelCount).To(Equal(1))
+			Expect(byID[matching.ID].InFlightCount).To(Equal(4))
+			for _, node := range []*BackendNode{empty, mismatched, unloading} {
+				Expect(byID[node.ID].ModelCount).To(BeZero())
+				Expect(byID[node.ID].InFlightCount).To(BeZero())
+			}
+
+			// Scheduling aggregates must treat all three ineligible rows as absent.
+			Expect(db.Model(&BackendNode{}).Where("id = ?", empty.ID).Update("available_vram", 30_000_000_000).Error).ToNot(HaveOccurred())
+			Expect(db.Model(&BackendNode{}).Where("id = ?", mismatched.ID).Update("available_vram", 20_000_000_000).Error).ToNot(HaveOccurred())
+			Expect(db.Model(&BackendNode{}).Where("id = ?", unloading.ID).Update("available_vram", 10_000_000_000).Error).ToNot(HaveOccurred())
+			candidateIDs := []string{matching.ID, empty.ID, mismatched.ID, unloading.ID}
+			for _, find := range []func() (*BackendNode, error){
+				func() (*BackendNode, error) { return registry.FindNodeWithVRAM(ctx, 0) },
+				func() (*BackendNode, error) { return registry.FindNodeWithVRAMFromSet(ctx, 0, candidateIDs) },
+				func() (*BackendNode, error) { return registry.FindIdleNode(ctx) },
+				func() (*BackendNode, error) { return registry.FindIdleNodeFromSet(ctx, candidateIDs) },
+				func() (*BackendNode, error) { return registry.FindLeastLoadedNode(ctx) },
+				func() (*BackendNode, error) { return registry.FindLeastLoadedNodeFromSet(ctx, candidateIDs) },
+			} {
+				found, err := find()
+				Expect(err).ToNot(HaveOccurred())
+				Expect(found.ID).To(Equal(empty.ID))
+			}
+
+			free, err := registry.FindNodesWithFreeSlot(ctx, "filtered-model", candidateIDs)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(free).To(ConsistOf(
+				HaveField("ID", empty.ID), HaveField("ID", mismatched.ID), HaveField("ID", unloading.ID),
+			))
+			capacity, err := registry.ClusterCapacityForModel(ctx, "filtered-model", candidateIDs)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(capacity).To(Equal(3))
+		})
+
+		It("atomically advances and quarantines stale active replicas", func() {
+			ctx := context.Background()
+			node := makeNode("revision-node", "10.0.2.1:50051", 8_000_000_000)
+			Expect(registry.Register(ctx, node, true)).To(Succeed())
+			Expect(registry.AdvanceModelConfigRevision(ctx, "revision-model", "rev-1")).To(BeEmpty())
+			Expect(registry.SetNodeModelRevision(ctx, node.ID, "revision-model", 0, "loaded", node.Address, 0, "rev-1", "hash-1")).To(Succeed())
+			Expect(registry.UpsertModelLoadInfoRevision(ctx, "revision-model", "llama-cpp", "rev-1", []byte("opts-1"))).To(Succeed())
+
+			quarantined, err := registry.AdvanceModelConfigRevision(ctx, "revision-model", "rev-2")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(quarantined).To(HaveLen(1))
+			Expect(quarantined[0].State).To(Equal("unloading"))
+			Expect(quarantined[0].CleanupAttempts).To(Equal(0))
+			Expect(quarantined[0].CleanupError).To(BeEmpty())
+
+			revision, err := registry.GetModelConfigRevision(ctx, "revision-model")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revision).To(Equal("rev-2"))
+			_, _, _, err = registry.GetModelLoadInfoRevision(ctx, "revision-model")
+			Expect(err).To(MatchError(gorm.ErrRecordNotFound))
+		})
+
+		It("rejects stale load-info writes without changing matching replay info", func() {
+			ctx := context.Background()
+			Expect(registry.AdvanceModelConfigRevision(ctx, "stale-model", "rev-2")).To(BeEmpty())
+			Expect(registry.UpsertModelLoadInfoRevision(ctx, "stale-model", "llama-cpp", "rev-2", []byte("good"))).To(Succeed())
+			Expect(registry.UpsertModelLoadInfoRevision(ctx, "stale-model", "vllm", "rev-1", []byte("stale"))).To(MatchError(ErrStaleModelConfigRevision))
+
+			backend, revision, blob, err := registry.GetModelLoadInfoRevision(ctx, "stale-model")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(backend).To(Equal("llama-cpp"))
+			Expect(revision).To(Equal("rev-2"))
+			Expect(blob).To(Equal([]byte("good")))
+		})
+
+		It("never replays mismatched or empty load info once current state exists", func() {
+			ctx := context.Background()
+			Expect(registry.AdvanceModelConfigRevision(ctx, "replay-filter", "rev-2")).To(BeEmpty())
+			for _, revision := range []string{"", "rev-1"} {
+				Expect(db.Where("model_name = ?", "replay-filter").Delete(&ModelLoadInfo{}).Error).ToNot(HaveOccurred())
+				Expect(db.Create(&ModelLoadInfo{ModelName: "replay-filter", BackendType: "llama-cpp", ConfigRevision: revision, ModelOptsBlob: []byte("stale")}).Error).ToNot(HaveOccurred())
+				_, _, _, err := registry.GetModelLoadInfoRevision(ctx, "replay-filter")
+				Expect(err).To(MatchError(gorm.ErrRecordNotFound))
+			}
+		})
+
+		It("records cleanup failures and lists only due unloading retries", func() {
+			ctx := context.Background()
+			node := makeNode("cleanup-node", "10.0.2.2:50051", 8_000_000_000)
+			Expect(registry.Register(ctx, node, true)).To(Succeed())
+			Expect(registry.SetNodeModelRevision(ctx, node.ID, "cleanup-model", 0, "unloading", node.Address, 0, "rev-1", "hash")).To(Succeed())
+			now := time.Now()
+			Expect(registry.RecordModelCleanupFailure(ctx, node.ID, "cleanup-model", 0, "worker unavailable", now.Add(-time.Second))).To(Succeed())
+
+			retries, err := registry.ListModelCleanupRetries(ctx, now, 10)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(retries).To(HaveLen(1))
+			Expect(retries[0].CleanupAttempts).To(Equal(1))
+			Expect(retries[0].CleanupError).To(Equal("worker unavailable"))
+		})
+
+		It("preserves a replacement registered in the same slot after cleanup was claimed", func() {
+			ctx := context.Background()
+			node := makeNode("cleanup-replacement", "10.0.2.20:50051", 8_000_000_000)
+			Expect(registry.Register(ctx, node, true)).To(Succeed())
+			Expect(registry.SetNodeModelRevision(ctx, node.ID, "cleanup-race", 0, "unloading", "10.0.2.20:6001", 0, "rev-old", "hash-old")).To(Succeed())
+
+			claimed, err := registry.ClaimModelCleanupRetries(ctx, time.Now(), time.Now().Add(time.Minute), 1)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(claimed).To(HaveLen(1))
+
+			Expect(db.Where("id = ?", claimed[0].ID).Delete(&NodeModel{}).Error).To(Succeed())
+			Expect(registry.SetNodeModelRevision(ctx, node.ID, "cleanup-race", 0, "loaded", "10.0.2.20:7001", 0, "rev-new", "hash-new")).To(Succeed())
+
+			deleted, err := registry.RemoveClaimedModelCleanup(ctx, claimed[0])
+			Expect(err).ToNot(HaveOccurred())
+			Expect(deleted).To(BeFalse())
+			models, err := registry.GetNodeModels(ctx, node.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(models).To(ConsistOf(And(
+				HaveField("ConfigRevision", "rev-new"),
+				HaveField("Address", "10.0.2.20:7001"),
+				HaveField("State", "loaded"),
+			)))
+		})
+
+		It("preserves revision state and replay info across worker re-registration", func() {
+			ctx := context.Background()
+			node := makeNode("revision-reregister", "10.0.2.3:50051", 8_000_000_000)
+			Expect(registry.Register(ctx, node, true)).To(Succeed())
+			Expect(registry.AdvanceModelConfigRevision(ctx, "replay-model", "rev-1")).To(BeEmpty())
+			Expect(registry.UpsertModelLoadInfoRevision(ctx, "replay-model", "llama-cpp", "rev-1", []byte("opts"))).To(Succeed())
+			Expect(registry.SetNodeModelRevision(ctx, node.ID, "replay-model", 0, "loaded", node.Address, 0, "rev-1", "hash")).To(Succeed())
+
+			restarted := makeNode("revision-reregister", "10.0.2.3:50052", 8_000_000_000)
+			Expect(registry.Register(ctx, restarted, true)).To(Succeed())
+			models, err := registry.GetNodeModels(ctx, node.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(models).To(BeEmpty())
+			Expect(registry.GetModelConfigRevision(ctx, "replay-model")).To(Equal("rev-1"))
+			_, revision, blob, err := registry.GetModelLoadInfoRevision(ctx, "replay-model")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revision).To(Equal("rev-1"))
+			Expect(blob).To(Equal([]byte("opts")))
+		})
+	})
 })
 
 var _ = Describe("ModelScheduling spread + seeding", func() {
@@ -1575,5 +1936,51 @@ var _ = Describe("ModelScheduling spread + seeding", func() {
 
 		n, _ := registry.GetModelScheduling(context.Background(), "n")
 		Expect(n.SpreadAll).To(BeTrue())
+	})
+})
+
+var _ = Describe("NodeRegistry carrier attachment", func() {
+	var (
+		db       *gorm.DB
+		registry *NodeRegistry
+	)
+
+	BeforeEach(func() {
+		db = testutil.SetupTestDB()
+		var err error
+		registry, err = NewNodeRegistry(db)
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("stores no attachment for a node that reports none", func() {
+		node := &BackendNode{Name: "plain", NodeType: NodeTypeBackend, Address: "10.0.0.3:50051"}
+		Expect(registry.Register(context.Background(), node, true)).To(Succeed())
+
+		var got BackendNode
+		Expect(db.First(&got, "id = ?", node.ID).Error).To(Succeed())
+		Expect(got.Attached).To(BeEmpty())
+	})
+
+	It("keeps the attachment a node reported", func() {
+		node := &BackendNode{Name: "dual", NodeType: NodeTypeBackend, Address: "10.0.0.4:50051", Attached: "nats,tunnel"}
+		Expect(registry.Register(context.Background(), node, true)).To(Succeed())
+
+		var got BackendNode
+		Expect(db.First(&got, "id = ?", node.ID).Error).To(Succeed())
+		Expect(got.Attached).To(Equal("nats,tunnel"))
+	})
+
+	It("drops the attached_epoch column of the old change of carrier and keeps the rows", func() {
+		Expect(db.Exec(`ALTER TABLE backend_nodes ADD COLUMN attached_epoch bigint DEFAULT 0`).Error).To(Succeed())
+		Expect(db.Migrator().HasColumn(&BackendNode{}, "attached_epoch")).To(BeTrue())
+		node := &BackendNode{Name: "old", NodeType: NodeTypeBackend, Address: "10.0.0.5:50051", Attached: "nats"}
+		Expect(registry.Register(context.Background(), node, true)).To(Succeed())
+
+		_, err := NewNodeRegistry(db)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(db.Migrator().HasColumn(&BackendNode{}, "attached_epoch")).To(BeFalse())
+		var got BackendNode
+		Expect(db.First(&got, "id = ?", node.ID).Error).To(Succeed())
+		Expect(got.Attached).To(Equal("nats"))
 	})
 })

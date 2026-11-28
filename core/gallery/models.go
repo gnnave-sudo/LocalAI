@@ -13,9 +13,11 @@ import (
 
 	"dario.cat/mergo"
 	lconfig "github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/pkg/atomicfile"
 	"github.com/mudler/LocalAI/pkg/downloader"
 	"github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/LocalAI/pkg/modelartifacts"
+	"github.com/mudler/LocalAI/pkg/oci"
 	"github.com/mudler/LocalAI/pkg/system"
 	"github.com/mudler/LocalAI/pkg/utils"
 	"github.com/mudler/LocalAI/pkg/vram"
@@ -70,6 +72,33 @@ type ModelConfig struct {
 	EntryName       string `yaml:"entry_name,omitempty"`
 	ResolvedVariant string `yaml:"resolved_variant,omitempty"`
 	PinnedVariant   string `yaml:"pinned_variant,omitempty"`
+
+	// The fields below are the version 2 gallery file (see SidecarVersion).
+	// They are written by InstallModel and the upgrade, never read from a
+	// gallery's base config.
+
+	Version int     `yaml:"version,omitempty"`
+	Origin  *Origin `yaml:"origin,omitempty"`
+	// ConfigSHA256 is the hash of the model config as LocalAI last wrote it,
+	// by an install, an upgrade or an edit. A config on disk with another hash
+	// was changed outside LocalAI.
+	ConfigSHA256 string        `yaml:"config_sha256,omitempty"`
+	Managed      []ManagedFile `yaml:"managed,omitempty"`
+	// Hold is the owner's "hold this version" flag: the update check reports
+	// the model as held and offers no update. A reinstall keeps it.
+	Hold    bool     `yaml:"hold,omitempty"`
+	Upgrade *Journal `yaml:"upgrade,omitempty"`
+}
+
+// clearSidecarState drops the version 2 fields, which a gallery base config
+// must never set.
+func (c *ModelConfig) clearSidecarState() {
+	c.Version = 0
+	c.Origin = nil
+	c.ConfigSHA256 = ""
+	c.Managed = nil
+	c.Hold = false
+	c.Upgrade = nil
 }
 
 type File struct {
@@ -79,8 +108,8 @@ type File struct {
 }
 
 type PromptTemplate struct {
-	Name    string `yaml:"name"`
-	Content string `yaml:"content"`
+	Name    string `yaml:"name" json:"name"`
+	Content string `yaml:"content" json:"content"`
 }
 
 // variantOptions turns an entry's declared variants into selectable options,
@@ -228,6 +257,12 @@ func ResolveVariant(models []*GalleryModel, entry *GalleryModel, env ResolveEnv,
 		source = FindGalleryElement(models, selected.Variant.Model)
 	}
 
+	return variantInstallTarget(entry, source), selected.Variant, nil
+}
+
+// variantInstallTarget returns source (the entry itself or one of its
+// variants) as a concrete install target named and presented as entry.
+func variantInstallTarget(entry, source *GalleryModel) *GalleryModel {
 	resolved := *source
 	resolved.Name = entry.Name
 	resolved.Description = entry.Description
@@ -257,7 +292,7 @@ func ResolveVariant(models []*GalleryModel, entry *GalleryModel, env ResolveEnv,
 	resolved.URLs = slices.Clone(entry.URLs)
 	resolved.Tags = slices.Clone(entry.Tags)
 
-	return &resolved, selected.Variant, nil
+	return &resolved
 }
 
 // HostResolveEnv describes this machine to variant selection.
@@ -369,6 +404,130 @@ func deepCopyYAMLValue(v any) any {
 	}
 }
 
+// GalleryInstall is a gallery entry resolved into what InstallModel takes: the
+// installed name, the gallery config, the overrides and the origin to record.
+type GalleryInstall struct {
+	Name      string
+	Config    ModelConfig
+	Overrides map[string]any
+	Origin    *Origin
+}
+
+// buildGalleryInstall fetches the base config of the build to install (model,
+// which is parent itself or the variant it resolved to) and merges the entry
+// and the request into what InstallModel takes. record carries the variant
+// resolution, nil for an entry without variants.
+func buildGalleryInstall(ctx context.Context, basePath string, parent, model *GalleryModel, record *ModelConfig, req GalleryModel) (*GalleryInstall, error) {
+	var config ModelConfig
+	// The digest covers the gallery's payload only, so it is taken before
+	// the request's overrides are merged into model.Overrides below.
+	var resolvedForDigest *GalleryModel
+	if model != parent {
+		resolvedForDigest = &GalleryModel{Metadata: Metadata{URL: model.URL, AdditionalFiles: slices.Clone(model.AdditionalFiles)},
+			ConfigFile: deepCopyStringMap(model.ConfigFile), Overrides: deepCopyStringMap(model.Overrides)}
+	}
+	parentForDigest := *parent
+	parentForDigest.Overrides = deepCopyStringMap(parent.Overrides)
+	baseConfigSHA := ""
+
+	if len(model.URL) > 0 {
+		var err error
+		config, baseConfigSHA, err = galleryConfigWithHash(ctx, model.URL, basePath)
+		if err != nil {
+			xlog.Error("failed to get gallery config for url", "error", err, "url", model.URL)
+			return nil, err
+		}
+		config.Description = model.Description
+		config.License = model.License
+	} else if len(model.ConfigFile) > 0 {
+		// TODO: is this worse than using the override method with a blank cfg yaml?
+		reYamlConfig, err := yaml.Marshal(model.ConfigFile)
+		if err != nil {
+			return nil, err
+		}
+		config = ModelConfig{
+			ConfigFile:  string(reYamlConfig),
+			Description: model.Description,
+			License:     model.License,
+			Name:        model.Name,
+			Files:       make([]File, 0), // Real values get added below, must be blank
+			// URLs are deliberately not seeded here: they are appended once
+			// below for both branches, and seeding them too would write every
+			// URL twice into the persisted gallery file.
+			// Prompt Template Skipped for now - I expect in this mode that they will be delivered as files.
+		}
+	} else {
+		// An entry that names no base config describes itself entirely
+		// through overrides: and files:, so the base is simply empty.
+		//
+		// This is what the several hundred entries pointing at
+		// gallery/virtual.yaml were already getting. That stub carries only
+		// a name, a description and a license, all three of which are
+		// overwritten from the gallery entry a few lines up, and overrides
+		// reach InstallModel as a separate argument rather than being merged
+		// into the fetched config. So the fetch bought nothing beyond a
+		// round trip to GitHub on every install, and an author who omits the
+		// key is asking for exactly the same thing.
+		if !model.installsSomething(req) {
+			return nil, fmt.Errorf("gallery model %q installs nothing: it declares no url, no config_file, no overrides and no files", model.Name)
+		}
+		config = ModelConfig{
+			Description: model.Description,
+			License:     model.License,
+			Name:        model.Name,
+			Files:       make([]File, 0), // Real values get added below, must be blank
+			// URLs are appended once below for every branch, as in the
+			// config_file case above.
+		}
+	}
+
+	if record != nil {
+		config.EntryName = record.EntryName
+		config.ResolvedVariant = record.ResolvedVariant
+		config.PinnedVariant = record.PinnedVariant
+		// The variant's own name would otherwise be persisted here, which
+		// contradicts the whole point of variants: the model is known by
+		// the entry's stable name regardless of which variant backs it.
+		config.Name = record.EntryName
+	}
+
+	installName := model.Name
+	if req.Name != "" {
+		installName = req.Name
+	}
+
+	// Copy the model configuration from the request schema
+	config.URLs = append(config.URLs, model.URLs...)
+	config.Icon = model.Icon
+	config.Files = append(config.Files, req.AdditionalFiles...)
+	config.Files = append(config.Files, model.AdditionalFiles...)
+
+	// TODO model.Overrides could be merged with user overrides (not defined yet)
+	if req.Overrides != nil {
+		if err := mergo.Merge(&model.Overrides, req.Overrides, mergo.WithOverride); err != nil {
+			return nil, err
+		}
+	}
+
+	if resolvedForDigest == nil {
+		resolvedForDigest = &parentForDigest
+	}
+	overridesSHA256, err := canonicalSHA256(model.Overrides)
+	if err != nil {
+		return nil, err
+	}
+	origin := &Origin{
+		Gallery:          parent.Gallery.Name,
+		EntryName:        parent.Name,
+		ConfigURL:        model.URL,
+		EntryDigest:      EntryDigest(&parentForDigest, resolvedForDigest, baseConfigSHA),
+		BaseConfigSHA256: baseConfigSHA,
+		OverridesSHA256:  overridesSHA256,
+		RequestOverrides: deepCopyStringMap(req.Overrides),
+	}
+	return &GalleryInstall{Name: installName, Config: config, Overrides: model.Overrides, Origin: origin}, nil
+}
+
 // Installs a model from the gallery
 func InstallModelFromGallery(
 	ctx context.Context,
@@ -379,90 +538,15 @@ func InstallModelFromGallery(
 
 	installOpts := applyInstallOptions(options...)
 
-	applyModel := func(model *GalleryModel, record *ModelConfig) error {
+	applyModel := func(parent, model *GalleryModel, record *ModelConfig) error {
 		name = strings.ReplaceAll(name, string(os.PathSeparator), "__")
 
-		var config ModelConfig
-
-		if len(model.URL) > 0 {
-			var err error
-			config, err = GetGalleryConfigFromURLWithContext[ModelConfig](ctx, model.URL, systemState.Model.ModelsPath)
-			if err != nil {
-				return err
-			}
-			config.Description = model.Description
-			config.License = model.License
-		} else if len(model.ConfigFile) > 0 {
-			// TODO: is this worse than using the override method with a blank cfg yaml?
-			reYamlConfig, err := yaml.Marshal(model.ConfigFile)
-			if err != nil {
-				return err
-			}
-			config = ModelConfig{
-				ConfigFile:  string(reYamlConfig),
-				Description: model.Description,
-				License:     model.License,
-				Name:        model.Name,
-				Files:       make([]File, 0), // Real values get added below, must be blank
-				// URLs are deliberately not seeded here: they are appended once
-				// below for both branches, and seeding them too would write every
-				// URL twice into the persisted gallery file.
-				// Prompt Template Skipped for now - I expect in this mode that they will be delivered as files.
-			}
-		} else {
-			// An entry that names no base config describes itself entirely
-			// through overrides: and files:, so the base is simply empty.
-			//
-			// This is what the several hundred entries pointing at
-			// gallery/virtual.yaml were already getting. That stub carries only
-			// a name, a description and a license, all three of which are
-			// overwritten from the gallery entry a few lines up, and overrides
-			// reach InstallModel as a separate argument rather than being merged
-			// into the fetched config. So the fetch bought nothing beyond a
-			// round trip to GitHub on every install, and an author who omits the
-			// key is asking for exactly the same thing.
-			if !model.installsSomething(req) {
-				return fmt.Errorf("gallery model %q installs nothing: it declares no url, no config_file, no overrides and no files", model.Name)
-			}
-			config = ModelConfig{
-				Description: model.Description,
-				License:     model.License,
-				Name:        model.Name,
-				Files:       make([]File, 0), // Real values get added below, must be blank
-				// URLs are appended once below for every branch, as in the
-				// config_file case above.
-			}
+		inst, err := buildGalleryInstall(ctx, systemState.Model.ModelsPath, parent, model, record, req)
+		if err != nil {
+			return err
 		}
-
-		if record != nil {
-			config.EntryName = record.EntryName
-			config.ResolvedVariant = record.ResolvedVariant
-			config.PinnedVariant = record.PinnedVariant
-			// The variant's own name would otherwise be persisted here, which
-			// contradicts the whole point of variants: the model is known by
-			// the entry's stable name regardless of which variant backs it.
-			config.Name = record.EntryName
-		}
-
-		installName := model.Name
-		if req.Name != "" {
-			installName = req.Name
-		}
-
-		// Copy the model configuration from the request schema
-		config.URLs = append(config.URLs, model.URLs...)
-		config.Icon = model.Icon
-		config.Files = append(config.Files, req.AdditionalFiles...)
-		config.Files = append(config.Files, model.AdditionalFiles...)
-
-		// TODO model.Overrides could be merged with user overrides (not defined yet)
-		if req.Overrides != nil {
-			if err := mergo.Merge(&model.Overrides, req.Overrides, mergo.WithOverride); err != nil {
-				return err
-			}
-		}
-
-		installedModel, err := InstallModel(ctx, systemState, installName, &config, model.Overrides, downloadStatus, enforceScan, options...)
+		installOptions := append(slices.Clone(options), WithOrigin(inst.Origin))
+		installedModel, err := InstallModel(ctx, systemState, inst.Name, &inst.Config, inst.Overrides, downloadStatus, enforceScan, installOptions...)
 		if err != nil {
 			return err
 		}
@@ -495,10 +579,12 @@ func InstallModelFromGallery(
 		// A caller who named a variant asked for something this entry cannot
 		// give. Installing the entry anyway would look like success while
 		// quietly ignoring the choice, so it is refused by name instead.
-		if installOpts.variant != "" {
+		// Naming the entry itself is not a choice between builds: it is the
+		// only build there is, so the request is already honored.
+		if installOpts.variant != "" && installOpts.variant != model.Name {
 			return fmt.Errorf("%w: %q was requested but model %q declares no variants", ErrPinNotFound, installOpts.variant, model.Name)
 		}
-		return applyModel(model, nil)
+		return applyModel(model, model, nil)
 	}
 
 	pin := installOpts.variant
@@ -554,22 +640,43 @@ func InstallModelFromGallery(
 		"model", model.Name, "variant", variant.Model,
 		"available_memory", env.AvailableMemory, "pinned", pin != "")
 
-	return applyModel(resolved, &ModelConfig{
+	return applyModel(model, resolved, &ModelConfig{
 		EntryName:       model.Name,
 		ResolvedVariant: variant.Model,
 		PinnedVariant:   pin,
 	})
 }
 
-func InstallModel(ctx context.Context, systemState *system.SystemState, nameOverride string, galleryConfig *ModelConfig, configOverrides map[string]any, downloadStatus func(string, string, string, float64), enforceScan bool, options ...InstallOption) (*lconfig.ModelConfig, error) {
+// InstallPlan is what an install writes, worked out before anything is
+// downloaded or written. The upgrade uses it to stage a new version beside the
+// installed one.
+type InstallPlan struct {
+	// Name is the installed model name.
+	Name string
+	// WriteConfig is false when the install writes no model config (an entry
+	// with no base config and no overrides).
+	WriteConfig bool
+	ConfigYAML  []byte
+	Model       lconfig.ModelConfig
+	// Gallery is the gallery config the plan was made from: its files and
+	// prompt templates are what the install downloads and writes.
+	Gallery *ModelConfig
+}
+
+// PlanInstall works out the model config an install would write: the gallery
+// config merged with the overrides, the inference defaults and the bound
+// artifact. It validates the config and checks the backend when installs of
+// backends are off. It writes nothing, except that binding an artifact
+// materializes it (WithoutArtifactBinding skips that).
+func PlanInstall(ctx context.Context, systemState *system.SystemState, nameOverride string, galleryConfig *ModelConfig, configOverrides map[string]any, enforceScan bool, options ...InstallOption) (*InstallPlan, error) {
 	installOptions := applyInstallOptions(options...)
+	return planInstall(ctx, systemState, nameOverride, galleryConfig, configOverrides, enforceScan, installOptions)
+}
+
+func planInstall(ctx context.Context, systemState *system.SystemState, nameOverride string, galleryConfig *ModelConfig, configOverrides map[string]any, enforceScan bool, installOptions installOptions) (*InstallPlan, error) {
 	config := galleryConfig
 	basePath := systemState.Model.ModelsPath
-	// Create base path if it doesn't exist
-	err := os.MkdirAll(basePath, 0750)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create base path: %v", err)
-	}
+	var err error
 
 	if len(configOverrides) > 0 {
 		xlog.Debug("Config overrides", "overrides", configOverrides)
@@ -585,7 +692,6 @@ func InstallModel(ctx context.Context, systemState *system.SystemState, nameOver
 	}
 
 	modelConfig := lconfig.ModelConfig{}
-	configFilePath := filepath.Join(basePath, name+".yaml")
 	var updatedConfigYAML []byte
 	writeConfig := len(configOverrides) != 0 || len(config.ConfigFile) != 0
 
@@ -622,42 +728,72 @@ func InstallModel(ctx context.Context, systemState *system.SystemState, nameOver
 		lconfig.ApplyInferenceDefaults(&modelConfig, name, modelConfig.Model)
 
 		// Merge inference defaults into configMap so they are persisted without losing unknown fields.
-		if modelConfig.Temperature != nil {
-			if _, exists := configMap["temperature"]; !exists {
-				configMap["temperature"] = *modelConfig.Temperature
+		// They belong under "parameters": ModelConfig embeds PredictionOptions with
+		// that yaml key, so a top level "temperature" parses without error and is
+		// then ignored for the life of the model.
+		params, mergeable := configMap["parameters"].(map[string]any)
+		if configMap["parameters"] == nil {
+			params, mergeable = map[string]any{}, true
+		}
+		if mergeable {
+			// An entry that sets one of these keeps its own value. ApplyInferenceDefaults
+			// already skipped those fields; this keeps the write side symmetric.
+			setDefault := func(key string, value any) {
+				if _, exists := params[key]; !exists {
+					params[key] = value
+				}
+			}
+			if modelConfig.Temperature != nil {
+				setDefault("temperature", *modelConfig.Temperature)
+			}
+			if modelConfig.TopP != nil {
+				setDefault("top_p", *modelConfig.TopP)
+			}
+			if modelConfig.TopK != nil {
+				setDefault("top_k", *modelConfig.TopK)
+			}
+			if modelConfig.MinP != nil {
+				setDefault("min_p", *modelConfig.MinP)
+			}
+			if modelConfig.RepeatPenalty != 0 {
+				setDefault("repeat_penalty", modelConfig.RepeatPenalty)
+			}
+			if modelConfig.PresencePenalty != 0 {
+				setDefault("presence_penalty", modelConfig.PresencePenalty)
+			}
+			if len(params) > 0 {
+				configMap["parameters"] = params
 			}
 		}
-		if modelConfig.TopP != nil {
-			if _, exists := configMap["top_p"]; !exists {
-				configMap["top_p"] = *modelConfig.TopP
-			}
-		}
-		if modelConfig.TopK != nil {
-			if _, exists := configMap["top_k"]; !exists {
-				configMap["top_k"] = *modelConfig.TopK
-			}
-		}
-		if modelConfig.MinP != nil {
-			if _, exists := configMap["min_p"]; !exists {
-				configMap["min_p"] = *modelConfig.MinP
-			}
-		}
-		if modelConfig.RepeatPenalty != 0 {
-			if _, exists := configMap["repeat_penalty"]; !exists {
-				configMap["repeat_penalty"] = modelConfig.RepeatPenalty
-			}
-		}
-		if modelConfig.PresencePenalty != 0 {
-			if _, exists := configMap["presence_penalty"]; !exists {
-				configMap["presence_penalty"] = modelConfig.PresencePenalty
-			}
+
+		// The marshal above predates this merge, and the only other re-marshal is
+		// behind the artifact binding below, which an entry carrying files: never
+		// reaches. Without this the defaults are computed and then dropped on the
+		// way to disk.
+		updatedConfigYAML, err = yaml.Marshal(configMap)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal config with inference defaults: %v", err)
 		}
 
 		if valid, err := modelConfig.Validate(); !valid {
 			return nil, fmt.Errorf("failed to validate updated config YAML: %v", err)
 		}
 
-		if len(config.Files) == 0 {
+		if systemState.DisableBackendInstall && modelConfig.Backend != "" {
+			available := installOptions.backendAvailability
+			if available == nil {
+				available = LocalBackendAvailability(systemState)
+			}
+			ok, err := available(modelConfig.Backend)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, fmt.Errorf("%w: model %q needs backend %q, which is not installed", ErrBackendInstallDisabled, name, modelConfig.Backend)
+			}
+		}
+
+		if len(config.Files) == 0 && !installOptions.skipArtifactBinding {
 			artifactSpec, inferred, hasArtifact, err := modelConfig.PrimaryArtifactSpec(basePath)
 			if err != nil {
 				return nil, err
@@ -689,6 +825,28 @@ func InstallModel(ctx context.Context, systemState *system.SystemState, nameOver
 		}
 	}
 
+	return &InstallPlan{Name: name, WriteConfig: writeConfig, ConfigYAML: updatedConfigYAML, Model: modelConfig, Gallery: config}, nil
+}
+
+// InstallModel installs a model from a gallery config: it downloads the files,
+// writes the prompt templates, the model config and the gallery file. The
+// gallery file and the model config are written with a journal in between (see
+// commitInstall), so a crash between the two writes is undone or finished by
+// RecoverInstallJournals.
+func InstallModel(ctx context.Context, systemState *system.SystemState, nameOverride string, galleryConfig *ModelConfig, configOverrides map[string]any, downloadStatus func(string, string, string, float64), enforceScan bool, options ...InstallOption) (*lconfig.ModelConfig, error) {
+	installOptions := applyInstallOptions(options...)
+	basePath := systemState.Model.ModelsPath
+	// Create base path if it doesn't exist
+	if err := os.MkdirAll(basePath, 0750); err != nil {
+		return nil, fmt.Errorf("failed to create base path: %v", err)
+	}
+	plan, err := planInstall(ctx, systemState, nameOverride, galleryConfig, configOverrides, enforceScan, installOptions)
+	if err != nil {
+		return nil, err
+	}
+	config := plan.Gallery
+	modelConfig := plan.Model
+
 	// Download files and verify their SHA
 	tasks := make([]downloader.FileTask, 0, len(config.Files))
 	for i, file := range config.Files {
@@ -716,11 +874,12 @@ func InstallModel(ctx context.Context, systemState *system.SystemState, nameOver
 			}
 		}
 		tasks = append(tasks, downloader.FileTask{
-			URI:         downloader.URI(file.URI),
-			Destination: filePath,
-			SHA256:      file.SHA256,
-			FileIndex:   i,
-			TotalFiles:  len(config.Files),
+			URI:           downloader.URI(file.URI),
+			Destination:   filePath,
+			SHA256:        file.SHA256,
+			FileIndex:     i,
+			TotalFiles:    len(config.Files),
+			AfterDownload: checkOCIModelFile(file),
 		})
 	}
 	if err := downloader.DownloadFilesWithContext(ctx, tasks, downloadStatus); err != nil {
@@ -741,7 +900,7 @@ func InstallModel(ctx context.Context, systemState *system.SystemState, nameOver
 			return nil, fmt.Errorf("failed to create parent directory for prompt template %q: %v", template.Name, err)
 		}
 		// Create and write file content
-		err = os.WriteFile(filePath, []byte(template.Content), 0644)
+		err = atomicfile.Write(filePath, []byte(template.Content), 0644)
 		if err != nil {
 			return nil, fmt.Errorf("failed to write prompt template %q: %v", template.Name, err)
 		}
@@ -749,29 +908,29 @@ func InstallModel(ctx context.Context, systemState *system.SystemState, nameOver
 		xlog.Debug("Prompt template written", "template", template.Name)
 	}
 
-	if writeConfig {
-		if len(modelConfig.Artifacts) > 0 {
-			modelartifacts.ReportProgress(ctx, modelartifacts.ProgressEvent{
-				Phase: modelartifacts.PhasePersisting, Artifact: modelConfig.Artifacts[0].Name,
-			})
-		}
-		if err := writeModelConfigAtomic(configFilePath, updatedConfigYAML); err != nil {
-			return nil, fmt.Errorf("failed to atomically write updated config file: %w", err)
-		}
-
-		xlog.Debug("Written config file", "file", configFilePath)
+	if plan.WriteConfig && len(modelConfig.Artifacts) > 0 {
+		modelartifacts.ReportProgress(ctx, modelartifacts.ProgressEvent{
+			Phase: modelartifacts.PhasePersisting, Artifact: modelConfig.Artifacts[0].Name,
+		})
 	}
-
-	// Save the model gallery file for further reference
-	modelFile := filepath.Join(basePath, galleryFileName(name))
-	data, err := yaml.Marshal(config)
-	if err != nil {
+	if installOptions.modelLock != nil {
+		release, err := installOptions.modelLock(ctx, plan.Name)
+		if err != nil {
+			return nil, fmt.Errorf("write the model config: %w", err)
+		}
+		defer release()
+	}
+	// An upgrade, a hold or another install of the model in this process
+	// holds the claim: the commit would write over its gallery file.
+	releaseClaim, ok := TryClaimModel(plan.Name)
+	if !ok {
+		return nil, fmt.Errorf("write the model config: %w", ErrModelLocked)
+	}
+	defer releaseClaim()
+	if err := commitInstall(basePath, plan, installOptions.origin, installOptions.instance, time.Now()); err != nil {
 		return nil, err
 	}
-
-	xlog.Debug("Written gallery file", "file", modelFile)
-
-	return &modelConfig, os.WriteFile(modelFile, data, 0644)
+	return &modelConfig, nil
 }
 
 func galleryFileName(name string) string {
@@ -792,8 +951,11 @@ func GetLocalModelConfiguration(basePath string, name string) (*ModelConfig, err
 
 func listModelFiles(systemState *system.SystemState, name string) ([]string, error) {
 
+	// VerifyPath joins its argument onto the models path itself, so every
+	// check below passes the relative name: an already-joined absolute path
+	// always lands inside the base and the check would pass anything.
 	configFile := filepath.Join(systemState.Model.ModelsPath, fmt.Sprintf("%s.yaml", name))
-	if err := utils.VerifyPath(configFile, systemState.Model.ModelsPath); err != nil {
+	if err := utils.VerifyPath(fmt.Sprintf("%s.yaml", name), systemState.Model.ModelsPath); err != nil {
 		return nil, fmt.Errorf("failed to verify path %s: %w", configFile, err)
 	}
 
@@ -801,7 +963,7 @@ func listModelFiles(systemState *system.SystemState, name string) ([]string, err
 	name = strings.ReplaceAll(name, string(os.PathSeparator), "__")
 
 	galleryFile := filepath.Join(systemState.Model.ModelsPath, galleryFileName(name))
-	if err := utils.VerifyPath(galleryFile, systemState.Model.ModelsPath); err != nil {
+	if err := utils.VerifyPath(galleryFileName(name), systemState.Model.ModelsPath); err != nil {
 		return nil, fmt.Errorf("failed to verify path %s: %w", galleryFile, err)
 	}
 
@@ -810,6 +972,10 @@ func listModelFiles(systemState *system.SystemState, name string) ([]string, err
 
 	// Galleryname is the name of the model in this case
 	dat, err := os.ReadFile(configFile)
+	if errors.Is(err, os.ErrNotExist) {
+		// A model config may also be named .yml.
+		dat, err = os.ReadFile(strings.TrimSuffix(configFile, ".yaml") + ".yml")
+	}
 	if err == nil {
 		modelConfig := &lconfig.ModelConfig{}
 
@@ -829,9 +995,19 @@ func listModelFiles(systemState *system.SystemState, name string) ([]string, err
 	// read the model config
 	galleryconfig, err := ReadConfigFile[ModelConfig](galleryFile)
 	if err == nil && galleryconfig != nil {
+		// The old files a confirmed upgrade kept belong to the model too: a
+		// deletion removes them instead of leaving them on disk.
+		if galleryconfig.Upgrade != nil {
+			for _, f := range galleryconfig.Upgrade.RetainedFiles {
+				if err := utils.VerifyPath(f, systemState.Model.ModelsPath); err != nil {
+					return allFiles, fmt.Errorf("failed to verify path %s: %w", f, err)
+				}
+				allFiles = append(allFiles, filepath.Join(systemState.Model.ModelsPath, f))
+			}
+		}
 		for _, f := range galleryconfig.Files {
 			fullPath := filepath.Join(systemState.Model.ModelsPath, f.Filename)
-			if err := utils.VerifyPath(fullPath, systemState.Model.ModelsPath); err != nil {
+			if err := utils.VerifyPath(f.Filename, systemState.Model.ModelsPath); err != nil {
 				return allFiles, fmt.Errorf("failed to verify path %s: %w", fullPath, err)
 			}
 			allFiles = append(allFiles, fullPath)
@@ -842,7 +1018,7 @@ func listModelFiles(systemState *system.SystemState, name string) ([]string, err
 
 	for _, f := range additionalFiles {
 		fullPath := filepath.Join(filepath.Join(systemState.Model.ModelsPath, f))
-		if err := utils.VerifyPath(fullPath, systemState.Model.ModelsPath); err != nil {
+		if err := utils.VerifyPath(f, systemState.Model.ModelsPath); err != nil {
 			return allFiles, fmt.Errorf("failed to verify path %s: %w", fullPath, err)
 		}
 		allFiles = append(allFiles, fullPath)
@@ -856,15 +1032,59 @@ func listModelFiles(systemState *system.SystemState, name string) ([]string, err
 	return allFiles, nil
 }
 
+// IncompleteDeleteError reports a deletion that removed the model's
+// configuration, so the model is no longer installed, but could not remove
+// everything it owns. Callers must not roll the configuration back: the files
+// that did go are gone for good, and a configuration pointing at them would
+// leave the model listed as installed and broken.
+type IncompleteDeleteError struct {
+	Model string
+	Errs  []error
+}
+
+func (e *IncompleteDeleteError) Error() string {
+	return fmt.Sprintf("model %q was removed, but some files could not be deleted: %v", e.Model, errors.Join(e.Errs...))
+}
+
+func (e *IncompleteDeleteError) Unwrap() []error { return e.Errs }
+
+// DeleteModelFromSystem removes an installed model: its configuration, its
+// gallery metadata file and the files it declares that no other model uses.
+//
+// The configuration is removed first, and a failure there is returned with
+// nothing else touched. The configuration is what marks the model as
+// installed, so removing the weights while it stays would leave a model that is
+// listed but cannot load, and cannot be installed again. Failures on the other
+// files are collected into an *IncompleteDeleteError rather than only logged.
+//
+// A configuration that cannot be parsed still gets deleted, together with its
+// gallery metadata file: it must not make the model impossible to remove.
 func DeleteModelFromSystem(systemState *system.SystemState, name string) error {
 	configFile := filepath.Join(systemState.Model.ModelsPath, fmt.Sprintf("%s.yaml", name))
 
 	filesToRemove, err := listModelFiles(systemState, name)
+	var unreadable error
 	if err != nil {
-		return err
+		// Only a name that stays inside the models directory may fall back to
+		// removing just the configuration and the gallery metadata file.
+		if verr := utils.VerifyPath(fmt.Sprintf("%s.yaml", name), systemState.Model.ModelsPath); verr != nil {
+			return err
+		}
+		galleryName := strings.ReplaceAll(name, string(os.PathSeparator), "__")
+		if verr := utils.VerifyPath(galleryFileName(galleryName), systemState.Model.ModelsPath); verr != nil {
+			return err
+		}
+		if _, statErr := os.Stat(configFile); statErr != nil {
+			return err
+		}
+		unreadable = err
+		filesToRemove = []string{filepath.Join(systemState.Model.ModelsPath, galleryFileName(galleryName))}
 	}
 
+	packDirs := strataPackDirs(systemState, name)
+
 	allOtherFiles := []string{}
+	otherPackDirs := []string{}
 	// Get all files of all other models
 	fi, err := os.ReadDir(systemState.Model.ModelsPath)
 	if err != nil {
@@ -894,23 +1114,112 @@ func DeleteModelFromSystem(systemState *system.SystemState, name string) error {
 			continue
 		}
 		allOtherFiles = append(allOtherFiles, files...)
+		otherPackDirs = append(otherPackDirs, strataPackDirs(systemState, name)...)
 	}
 
 	xlog.Debug("Files to remove", "files", filesToRemove)
 	xlog.Debug("All other files", "files", allOtherFiles)
 
-	// Removing files
+	if err := utils.RemoveIfPresent(configFile); err != nil {
+		return fmt.Errorf("failed to remove model configuration %s: %w", configFile, err)
+	}
+
+	var failures []error
+	if unreadable != nil {
+		failures = append(failures, fmt.Errorf("configuration could not be read, so its model files were left in place: %w", unreadable))
+	}
+	// The pack directories go before the declared files: the model directory
+	// is one of them, and it can only be removed once the pack is gone. An
+	// unreadable configuration yields no pack directories.
+	if unreadable == nil {
+		for _, d := range packDirs {
+			if slices.Contains(otherPackDirs, d) {
+				xlog.Debug("Skipping pack directory because another model uses it", "dir", d)
+				continue
+			}
+			if e := os.RemoveAll(d); e != nil {
+				xlog.Error("failed to remove pack directory", "error", e, "dir", d)
+				failures = append(failures, e)
+			}
+		}
+	}
 	for _, f := range filesToRemove {
 		if slices.Contains(allOtherFiles, f) {
 			xlog.Debug("Skipping file because it is part of another model", "file", f)
 			continue
 		}
-		if e := os.Remove(f); e != nil {
+		if e := utils.RemoveIfPresent(f); e != nil {
 			xlog.Error("failed to remove file", "error", e, "file", f)
+			failures = append(failures, e)
 		}
 	}
+	if len(failures) > 0 {
+		return &IncompleteDeleteError{Model: name, Errs: failures}
+	}
+	return nil
+}
 
-	return os.Remove(configFile)
+// strataPackDirs returns the directories that the Strata backend builds from
+// the downloaded GGUF files of the named model: "pack" and its staging
+// directory "pack.partial", inside the model's own directory. The backend
+// builds them at load time when the model sets the pack_gguf option, so they
+// are not in the files the gallery declared and a delete would leave them.
+//
+// It returns nothing when the model does not build a pack, and nothing when the
+// model directory is not a directory of its own below the models path: a
+// model that points at the models path itself, or leaves it, must never lead
+// to a delete of a shared or outside directory.
+func strataPackDirs(systemState *system.SystemState, name string) []string {
+	modelsPath := systemState.Model.ModelsPath
+	if utils.VerifyPath(fmt.Sprintf("%s.yaml", name), modelsPath) != nil {
+		return nil
+	}
+	configFile := filepath.Join(modelsPath, fmt.Sprintf("%s.yaml", name))
+	dat, err := os.ReadFile(configFile)
+	if errors.Is(err, os.ErrNotExist) {
+		dat, err = os.ReadFile(strings.TrimSuffix(configFile, ".yaml") + ".yml")
+	}
+	if err != nil {
+		return nil
+	}
+	modelConfig := &lconfig.ModelConfig{}
+	if yaml.Unmarshal(dat, modelConfig) != nil {
+		return nil
+	}
+
+	buildsPack := false
+	for _, o := range modelConfig.Options {
+		k, v, _ := strings.Cut(o, ":")
+		switch strings.TrimSpace(k) {
+		case "pack":
+			return nil // a pack the user points at is not ours to remove
+		case "pack_gguf":
+			buildsPack = strings.TrimSpace(v) != ""
+		}
+	}
+	if !buildsPack || modelConfig.Model == "" {
+		return nil
+	}
+
+	rel := filepath.Clean(modelConfig.ModelFileName())
+	if rel == "." || filepath.IsAbs(rel) || utils.VerifyPath(rel, modelsPath) != nil {
+		return nil
+	}
+	// The backend uses the model directory, so a file name has no pack.
+	modelDir := filepath.Join(modelsPath, rel)
+	if fi, err := os.Stat(modelDir); err != nil || !fi.IsDir() {
+		return nil
+	}
+	// A link inside the model path must not lead the delete out of it.
+	realBase, err := filepath.EvalSymlinks(modelsPath)
+	if err != nil {
+		return nil
+	}
+	realDir, err := filepath.EvalSymlinks(modelDir)
+	if err != nil || realDir == realBase || utils.VerifyResolvedPath(realDir, realBase) != nil {
+		return nil
+	}
+	return []string{filepath.Join(modelDir, "pack"), filepath.Join(modelDir, "pack.partial")}
 }
 
 // This is ***NEVER*** going to be perfect or finished.
@@ -937,4 +1246,94 @@ func SafetyScanGalleryModel(galleryModel *GalleryModel) error {
 		}
 	}
 	return nil
+}
+
+// ClusterResolveEnv describes a CLUSTER to variant selection, where
+// HostResolveEnv describes one machine.
+//
+// It exists because a distributed controller is the wrong machine to ask. The
+// controller is typically a GPU-less pod while every model actually runs on a
+// worker, so a picker sized against it reports that a fleet of A100s can only
+// run the smallest CPU build, and auto-selection then installs exactly that.
+//
+// availableMemory is the largest single healthy node's budget, and capabilities
+// are the capability strings present in the cluster. Either may be empty: a
+// zero memory reading keeps the host's own figure and an empty capability list
+// keeps the host's own hardware verdict, so every degradation path lands back
+// on the single-node behavior rather than on a cluster described as having
+// nothing.
+func ClusterResolveEnv(ctx context.Context, systemState *system.SystemState, availableMemory uint64, capabilities []string) ResolveEnv {
+	env := HostResolveEnv(ctx, systemState)
+
+	if availableMemory > 0 {
+		env.AvailableMemory = availableMemory
+	}
+	if len(capabilities) == 0 {
+		return env
+	}
+
+	// One state pinned per capability, mirroring AvailableBackendsForCapabilities:
+	// the controller's own detection must not leak into a worker's verdict, and
+	// a forced capability on the controller image must not either.
+	nodeStates := make([]*system.SystemState, 0, len(capabilities))
+	for _, capability := range capabilities {
+		nodeStates = append(nodeStates, system.NewCapabilityState(capability,
+			system.WithBackendPath(systemState.Backend.BackendsPath)))
+	}
+
+	hostCompatible := env.BackendCompatible
+	// A union, because a variant only has to run SOMEWHERE. The controller
+	// stays in the union so a cluster whose workers all went offline still
+	// describes itself the way it did before distributed mode existed.
+	env.BackendCompatible = func(backend string) bool {
+		if hostCompatible != nil && hostCompatible(backend) {
+			return true
+		}
+		for _, nodeState := range nodeStates {
+			if nodeState.IsBackendCompatible(backend, "") {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Ranking follows the same hardware as the filter. Left on the controller's
+	// tokens, an NVIDIA fleet would be offered the GGUF build over the vLLM one
+	// even though nothing filtered the vLLM build out.
+	seen := make(map[string]struct{})
+	preference := make([]string, 0, len(nodeStates))
+	for _, nodeState := range nodeStates {
+		for _, token := range nodeState.EnginePreferenceTokens() {
+			if _, dup := seen[token]; dup {
+				continue
+			}
+			seen[token] = struct{}{}
+			preference = append(preference, token)
+		}
+	}
+	if len(preference) > 0 {
+		env.EnginePreference = preference
+	}
+
+	return env
+}
+
+// checkOCIModelFile returns the post-download check for a file that comes from
+// an OCI registry and is named as a GGUF model: the file must start with the
+// GGUF magic bytes, otherwise it is removed and the install fails with a clear
+// error. Any other file gets no check. An OCI image that was extracted into a
+// directory has no single file to check and passes.
+func checkOCIModelFile(file File) func(string) error {
+	if !downloader.URI(file.URI).LooksLikeOCI() || !strings.HasSuffix(strings.ToLower(file.Filename), ".gguf") {
+		return nil
+	}
+	return func(path string) error {
+		if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+			return nil
+		}
+		if err := oci.CheckGGUF(path); err != nil {
+			return fmt.Errorf("installing %s: %w", file.URI, err)
+		}
+		return nil
+	}
 }

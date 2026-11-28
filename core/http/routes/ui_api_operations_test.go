@@ -6,6 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"reflect"
+	"unsafe"
 
 	"github.com/labstack/echo/v4"
 	. "github.com/onsi/ginkgo/v2"
@@ -16,8 +19,28 @@ import (
 	"github.com/mudler/LocalAI/core/gallery"
 	"github.com/mudler/LocalAI/core/http/routes"
 	"github.com/mudler/LocalAI/core/services/galleryop"
+	"github.com/mudler/LocalAI/core/services/nodes"
+	"github.com/mudler/LocalAI/pkg/sqlitedb"
 	"github.com/mudler/LocalAI/pkg/system"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
+
+// operationsDB is the database of the specs that read durable operations: a
+// SQLite file of the spec, opened as LocalAI opens its own. The node registry
+// and the gallery store migrate and query it as they do PostgreSQL, and no
+// container is needed.
+func operationsDB() *gorm.DB {
+	GinkgoHelper()
+	db, err := sqlitedb.Open(filepath.Join(GinkgoT().TempDir(), "operations.db"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	Expect(err).ToNot(HaveOccurred())
+	DeferCleanup(func() {
+		if raw, err := db.DB(); err == nil {
+			_ = raw.Close()
+		}
+	})
+	return db
+}
 
 // parkedModelManager parks inside the operation the worker is running so a
 // spec can read /api/operations while that operation is genuinely in flight.
@@ -39,6 +62,164 @@ func (m *parkedModelManager) DeleteModel(name string) error {
 	<-m.release
 	return nil
 }
+
+func applicationWithDistributedServices(registry *nodes.NodeRegistry, router *nodes.SmartRouter) *application.Application {
+	app := &application.Application{}
+	field := reflect.ValueOf(app).Elem().FieldByName("distributed")
+	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(&application.DistributedServices{
+		Registry: registry,
+		Router:   router,
+	}))
+	return app
+}
+
+var _ = Describe("/api/operations with durable staging jobs", func() {
+	noopMw := func(next echo.HandlerFunc) echo.HandlerFunc { return next }
+
+	serveOperations := func(app *application.Application) []map[string]any {
+		GinkgoHelper()
+		appCfg := &config.ApplicationConfig{}
+		galleryService := galleryop.NewGalleryService(appCfg, nil)
+		opcache := galleryop.NewOpCache(galleryService)
+		e := echo.New()
+		routes.RegisterUIAPIRoutes(e, nil, nil, appCfg, galleryService, opcache, app, noopMw)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/operations", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		Expect(rec.Code).To(Equal(http.StatusOK))
+
+		var envelope struct {
+			Operations []map[string]any `json:"operations"`
+		}
+		Expect(json.Unmarshal(rec.Body.Bytes(), &envelope)).To(Succeed())
+		return envelope.Operations
+	}
+
+	operationByID := func(operations []map[string]any, id string) map[string]any {
+		GinkgoHelper()
+		for _, operation := range operations {
+			if operation["id"] == id {
+				return operation
+			}
+		}
+		return nil
+	}
+
+	It("includes database-only staging jobs and excludes other load phases", func() {
+		db := operationsDB()
+		registry, err := nodes.NewNodeRegistry(db)
+		Expect(err).ToNot(HaveOccurred())
+		router := nodes.NewSmartRouter(registry, nodes.SmartRouterOptions{})
+
+		durableJob, _, err := registry.ClaimLoadJobOn(context.Background(), "durable-model", "", "replica-a")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(registry.UpdateLoadJob(context.Background(), durableJob.Ref(), nodes.LoadJobUpdate{
+			State: nodes.LoadJobStateStaging, NodeID: "node-1", NodeName: "durable-node",
+			BytesSent: 25, TotalBytes: 100, FileIndex: 1, TotalFiles: 1,
+		})).To(Succeed())
+		loadingJob, _, err := registry.ClaimLoadJobOn(context.Background(), "loading-model", "", "replica-a")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(registry.UpdateLoadJob(context.Background(), loadingJob.Ref(), nodes.LoadJobUpdate{
+			State: nodes.LoadJobStateLoading,
+		})).To(Succeed())
+
+		operations := serveOperations(applicationWithDistributedServices(registry, router))
+		found := operationByID(operations, "staging:durable-model")
+		Expect(found).ToNot(BeNil())
+		Expect(found).To(SatisfyAll(
+			HaveKeyWithValue("name", "durable-model"),
+			HaveKeyWithValue("nodeID", "node-1"),
+			HaveKeyWithValue("nodeName", "durable-node"),
+			HaveKeyWithValue("phase", nodes.LoadJobStateStaging),
+			HaveKeyWithValue("progress", float64(25)),
+			HaveKeyWithValue("currentBytes", float64(25)),
+			HaveKeyWithValue("totalBytes", float64(100)),
+		))
+		Expect(operationByID(operations, "staging:loading-model")).To(BeNil())
+	})
+
+	It("shows one operation per model when it stages onto two nodes", func() {
+		db := operationsDB()
+		registry, err := nodes.NewNodeRegistry(db)
+		Expect(err).ToNot(HaveOccurred())
+		router := nodes.NewSmartRouter(registry, nodes.SmartRouterOptions{})
+		ctx := context.Background()
+		for _, n := range []struct {
+			id    string
+			bytes int64
+		}{{"node-a", 20}, {"node-b", 80}} {
+			job, claimed, err := registry.ClaimLoadJobOn(ctx, "split-model", n.id, "replica-a")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(claimed).To(BeTrue())
+			Expect(registry.UpdateLoadJob(ctx, job.Ref(), nodes.LoadJobUpdate{
+				State: nodes.LoadJobStateStaging, NodeName: n.id, BytesSent: n.bytes, TotalBytes: 100,
+			})).To(Succeed())
+		}
+
+		operations := serveOperations(applicationWithDistributedServices(registry, router))
+		matches := 0
+		for _, operation := range operations {
+			if operation["id"] == "staging:split-model" {
+				matches++
+				Expect(operation).To(HaveKeyWithValue("nodeID", "node-b"), "the load furthest along")
+			}
+		}
+		Expect(matches).To(Equal(1))
+	})
+
+	It("overlays a matching tracker snapshot without duplicating the durable job", func() {
+		db := operationsDB()
+		registry, err := nodes.NewNodeRegistry(db)
+		Expect(err).ToNot(HaveOccurred())
+		router := nodes.NewSmartRouter(registry, nodes.SmartRouterOptions{})
+		overlayJob, _, err := registry.ClaimLoadJobOn(context.Background(), "overlay-model", "", "replica-a")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(registry.UpdateLoadJob(context.Background(), overlayJob.Ref(), nodes.LoadJobUpdate{
+			State: nodes.LoadJobStateStaging, NodeName: "durable-node", BytesSent: 10, TotalBytes: 100,
+		})).To(Succeed())
+		router.StagingTracker().Start("overlay-model", "fresh-node", 1)
+		router.StagingTracker().UpdateFile("overlay-model", "weights.gguf", 1, 70, 100, "1 MB/s")
+
+		operations := serveOperations(applicationWithDistributedServices(registry, router))
+		matches := []map[string]any{}
+		for _, operation := range operations {
+			if operation["id"] == "staging:overlay-model" {
+				matches = append(matches, operation)
+			}
+		}
+		Expect(matches).To(HaveLen(1))
+		Expect(matches[0]).To(SatisfyAll(
+			HaveKeyWithValue("nodeName", "fresh-node"),
+			HaveKeyWithValue("progress", float64(70)),
+			HaveKeyWithValue("currentBytes", float64(70)),
+			HaveKeyWithValue("totalBytes", float64(100)),
+			HaveKeyWithValue("message", ContainSubstring("weights.gguf")),
+		))
+	})
+
+	It("retains tracker-only operations when the database read fails", func() {
+		db := operationsDB()
+		registry, err := nodes.NewNodeRegistry(db)
+		Expect(err).ToNot(HaveOccurred())
+		router := nodes.NewSmartRouter(registry, nodes.SmartRouterOptions{})
+		router.StagingTracker().Start("tracker-only", "local-node", 1)
+		router.StagingTracker().UpdateFile("tracker-only", "model.gguf", 1, 40, 100, "")
+
+		sqlDB, err := db.DB()
+		Expect(err).ToNot(HaveOccurred())
+		Expect(sqlDB.Close()).To(Succeed())
+
+		operations := serveOperations(applicationWithDistributedServices(registry, router))
+		found := operationByID(operations, "staging:tracker-only")
+		Expect(found).ToNot(BeNil())
+		Expect(found).To(SatisfyAll(
+			HaveKeyWithValue("progress", float64(40)),
+			HaveKeyWithValue("currentBytes", float64(40)),
+			HaveKeyWithValue("totalBytes", float64(100)),
+		))
+	})
+})
 
 // These specs guard the contract between the opcache (which stores
 // node-scoped backend installs under a "node:<nodeID>:<backend>" key) and the
@@ -199,6 +380,40 @@ var _ = Describe("/api/operations with node-scoped backend ops", func() {
 		// Critical: bare ops must NOT gain a misleading empty nodeID field.
 		Expect(found).ToNot(HaveKey("nodeID"), "non-node-scoped ops must NOT carry a nodeID field")
 		Expect(found["name"]).To(Equal("llama-cpp"))
+	})
+
+	It("marks a plugin install with isPlugin and names it by its plugin ID", func() {
+		state, err := system.GetSystemState(system.WithModelPath(GinkgoT().TempDir()))
+		Expect(err).NotTo(HaveOccurred())
+		appCfg := &config.ApplicationConfig{SystemState: state}
+		galleryService := galleryop.NewGalleryService(appCfg, nil)
+		opcache := galleryop.NewOpCache(galleryService)
+		jobID := "job-plugin"
+		opcache.Set(galleryop.PluginOpKey("fmt@team"), jobID)
+		galleryService.UpdateStatus(jobID, &galleryop.OpStatus{Message: "installing", Progress: 10, Cancellable: true})
+
+		e := echo.New()
+		routes.RegisterUIAPIRoutes(e, nil, nil, appCfg, galleryService, opcache, &application.Application{}, noopMw)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/operations", nil))
+		Expect(rec.Code).To(Equal(http.StatusOK))
+		var envelope struct {
+			Operations []map[string]any `json:"operations"`
+		}
+		Expect(json.Unmarshal(rec.Body.Bytes(), &envelope)).To(Succeed())
+		var found map[string]any
+		for _, op := range envelope.Operations {
+			if op["jobID"] == jobID {
+				found = op
+			}
+		}
+		Expect(found).NotTo(BeNil())
+		Expect(found).To(SatisfyAll(
+			HaveKeyWithValue("isPlugin", true),
+			HaveKeyWithValue("isAddon", false),
+			HaveKeyWithValue("isBackend", false),
+			HaveKeyWithValue("name", "fmt@team"),
+		))
 	})
 
 	It("reports an admitted operation the worker has not started as queued", func() {
@@ -395,6 +610,34 @@ var _ = Describe("/api/operations with node-scoped backend ops", func() {
 		Expect(found["isQueued"]).To(BeFalse())
 		Expect(found["isDeletion"]).To(BeTrue(), "a running removal must report as a removal, not an install")
 		Expect(found["taskType"]).To(Equal("deletion"))
+	})
+
+	It("reports a running backend upgrade as an upgrade, not an install", func() {
+		state, err := system.GetSystemState(system.WithModelPath(GinkgoT().TempDir()))
+		Expect(err).NotTo(HaveOccurred())
+		appCfg := &config.ApplicationConfig{SystemState: state}
+		galleryService := galleryop.NewGalleryService(appCfg, nil)
+		opcache := galleryop.NewOpCache(galleryService)
+
+		jobID := "job-upgrade-running"
+		opcache.SetBackend("llama-cpp", jobID)
+		galleryService.EnqueueBackendOp(galleryop.ManagementOp[gallery.GalleryBackend, any]{
+			ID:                 jobID,
+			GalleryElementName: "llama-cpp",
+			Upgrade:            true,
+		})
+		Eventually(func() *galleryop.OpStatus {
+			return galleryService.GetStatus(jobID)
+		}, "2s", "10ms").ShouldNot(BeNil())
+
+		// The worker's later writes do not repeat the flag. Admission owns it.
+		galleryService.UpdateStatus(jobID, &galleryop.OpStatus{Message: "upgrading llama-cpp", Progress: 30, Cancellable: true})
+
+		found := operationByJobID(appCfg, galleryService, opcache, jobID)
+		Expect(found).ToNot(BeNil(), "a running upgrade must be listed")
+		Expect(found["taskType"]).To(Equal("upgrade"))
+		Expect(found["isDeletion"]).To(BeFalse())
+		Expect(found["isBackend"]).To(BeTrue())
 	})
 
 	It("still reports a failed removal as a deletion", func() {

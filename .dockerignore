@@ -9,6 +9,10 @@ data
 examples/chatbot-ui/models
 backend/go/image/stablediffusion-ggml/build/
 backend/go/*/build
+backend/go/kimodocpp/build-*
+backend/go/kimodocpp/kimodocpp
+backend/go/gemxcpp/build-*
+backend/go/gemxcpp/gemxcpp
 backend/go/*/.cache
 backend/go/*/sources
 backend/go/*/package
@@ -60,9 +64,14 @@ backend/rust/*/target
 backend-images
 local-backends
 local-ai
+.claude
 .crush
+.tools
 protoc
 tests
 
 # Installed via npm inside the build stage; no need to ship the host copy.
 **/node_modules
+
+# The Android client app builds in its own workflow, never in the image.
+android/

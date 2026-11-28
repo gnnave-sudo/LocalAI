@@ -47,6 +47,27 @@ var _ = Describe("DistributedConfig backend NATS timeouts", func() {
 	})
 })
 
+// Heartbeat checkpointing makes last_heartbeat up to one checkpoint interval
+// stale by design, which is why the threshold defaults to 5 minutes. An
+// operator who widens the checkpoint has to widen this to match, so it has to
+// be reachable from the CLI rather than being a compile-time constant.
+var _ = Describe("DistributedConfig stale node threshold", func() {
+	It("defaults to 5 minutes, wide enough to cover a suppressed beat", func() {
+		Expect(config.DistributedConfig{}.StaleNodeThresholdOrDefault()).
+			To(Equal(5 * time.Minute))
+		Expect(config.DefaultStaleNodeThreshold).
+			To(BeNumerically(">", config.DefaultNodeHeartbeatCheckpoint),
+				"a threshold at or below the checkpoint interval marks healthy, "+
+					"beating nodes offline every cycle")
+	})
+
+	It("is configurable, so a widened checkpoint can be matched", func() {
+		o := config.NewApplicationConfig(config.WithStaleNodeThreshold(20 * time.Minute))
+		Expect(o.Distributed.StaleNodeThreshold).To(Equal(20 * time.Minute))
+		Expect(o.Distributed.StaleNodeThresholdOrDefault()).To(Equal(20 * time.Minute))
+	})
+})
+
 var _ = Describe("DistributedConfig flag-name constants", func() {
 	// Pin the kebab-case strings so a rename of the Go field name (or a
 	// CLI flag naming convention change) forces the constant to update,
@@ -62,11 +83,23 @@ var _ = Describe("DistributedConfig flag-name constants", func() {
 		Entry("drain timeout", config.FlagDrainTimeout, "drain-timeout"),
 		Entry("health check interval", config.FlagHealthCheckInterval, "health-check-interval"),
 		Entry("stale node threshold", config.FlagStaleNodeThreshold, "stale-node-threshold"),
-		Entry("MCP CI job timeout", config.FlagMCPCIJobTimeout, "mcp-ci-job-timeout"),
+		Entry("node heartbeat checkpoint", config.FlagNodeHeartbeatCheckpoint, "node-heartbeat-checkpoint"),
 		Entry("backend install timeout", config.FlagBackendInstallTimeout, "backend-install-timeout"),
 		Entry("backend upgrade timeout", config.FlagBackendUpgradeTimeout, "backend-upgrade-timeout"),
 		Entry("model load timeout", config.FlagModelLoadTimeout, "model-load-timeout"),
+		Entry("model config resync interval", config.FlagModelConfigResyncInterval, "model-config-resync-interval"),
 	)
+})
+
+var _ = Describe("DistributedConfig without a NATS URL", func() {
+	It("is valid: a deployment with only PostgreSQL broadcasts over PostgreSQL", func() {
+		Expect(config.DistributedConfig{Enabled: true}.Validate()).To(Succeed())
+	})
+
+	It("keeps the NATS URL when one is given", func() {
+		o := config.NewApplicationConfig(config.WithNatsURL("nats://localhost:4222"))
+		Expect(o.Distributed.NatsURL).To(Equal("nats://localhost:4222"))
+	})
 })
 
 var _ = Describe("DistributedConfig.Validate negative-duration errors", func() {
@@ -80,6 +113,23 @@ var _ = Describe("DistributedConfig.Validate negative-duration errors", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring(config.FlagBackendInstallTimeout))
 		Expect(err.Error()).To(ContainSubstring("must not be negative"))
+	})
+
+	It("rejects a negative ModelConfigResyncInterval with the flag name in the error", func() {
+		c := config.DistributedConfig{
+			Enabled:                   true,
+			NatsURL:                   "nats://localhost:4222",
+			ModelConfigResyncInterval: -1 * time.Second,
+		}
+		err := c.Validate()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(config.FlagModelConfigResyncInterval))
+		Expect(err.Error()).To(ContainSubstring("must not be negative"))
+	})
+
+	It("defaults the model config resync interval", func() {
+		Expect(config.DistributedConfig{}.ModelConfigResyncIntervalOrDefault()).To(Equal(config.DefaultModelConfigResyncInterval))
+		Expect(config.DistributedConfig{ModelConfigResyncInterval: time.Minute}.ModelConfigResyncIntervalOrDefault()).To(Equal(time.Minute))
 	})
 
 	It("rejects a negative BackendUpgradeTimeout with the flag name in the error", func() {
@@ -102,6 +152,30 @@ var _ = Describe("DistributedConfig.Validate negative-duration errors", func() {
 		err := c.Validate()
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring(config.FlagModelLoadTimeout))
+		Expect(err.Error()).To(ContainSubstring("must not be negative"))
+	})
+
+	It("rejects a negative ChatWorkerMaxTurns with the flag name in the error", func() {
+		c := config.DistributedConfig{
+			Enabled:            true,
+			NatsURL:            "nats://localhost:4222",
+			ChatWorkerMaxTurns: -1,
+		}
+		err := c.Validate()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(config.FlagChatWorkerMaxTurns))
+		Expect(err.Error()).To(ContainSubstring("must not be negative"))
+	})
+
+	It("rejects a negative ChatStartTimeout with the flag name in the error", func() {
+		c := config.DistributedConfig{
+			Enabled:          true,
+			NatsURL:          "nats://localhost:4222",
+			ChatStartTimeout: -1 * time.Second,
+		}
+		err := c.Validate()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(config.FlagChatStartTimeout))
 		Expect(err.Error()).To(ContainSubstring("must not be negative"))
 	})
 

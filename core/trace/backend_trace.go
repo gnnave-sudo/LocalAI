@@ -1,7 +1,9 @@
 package trace
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -13,12 +15,15 @@ import (
 	"time"
 
 	"github.com/emirpasic/gods/v2/queues/circularbuffer"
+	"github.com/mudler/LocalAI/core/privacy"
 	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/core/trace/tracepersist"
 	"github.com/mudler/xlog"
 )
 
 type BackendTraceType string
+
+type BackendTraceStatus string
 
 const (
 	BackendTraceLLM             BackendTraceType = "llm"
@@ -28,12 +33,15 @@ const (
 	BackendTraceVideoGeneration BackendTraceType = "video_generation"
 	BackendTrace3DGeneration    BackendTraceType = "3d_generation"
 	BackendTrace3DRemesh        BackendTraceType = "3d_remesh"
+	BackendTrace3DAnimation     BackendTraceType = "3d_animation"
+	BackendTraceMotion          BackendTraceType = "motion"
 	BackendTraceTTS             BackendTraceType = "tts"
 	BackendTraceSoundGeneration BackendTraceType = "sound_generation"
 	BackendTraceRerank          BackendTraceType = "rerank"
 	BackendTraceTokenize        BackendTraceType = "tokenize"
 	BackendTraceDetection       BackendTraceType = "detection"
 	BackendTraceDepth           BackendTraceType = "depth"
+	BackendTraceForecast        BackendTraceType = "forecast"
 	BackendTraceFaceVerify      BackendTraceType = "face_verify"
 	BackendTraceFaceAnalyze     BackendTraceType = "face_analyze"
 	BackendTraceVoiceVerify     BackendTraceType = "voice_verify"
@@ -45,19 +53,27 @@ const (
 	BackendTraceTokenClassify   BackendTraceType = "token_classify"
 	BackendTracePatternPII      BackendTraceType = "pattern_pii"
 	BackendTraceVectorStore     BackendTraceType = "vector_store"
+	BackendTraceFailover        BackendTraceType = "failover"
+)
+
+const (
+	BackendTraceRunning   BackendTraceStatus = "running"
+	BackendTraceCompleted BackendTraceStatus = "completed"
+	BackendTraceFailed    BackendTraceStatus = "failed"
 )
 
 type BackendTrace struct {
 	// ID identifies this trace for the lifetime of the process, so the list
 	// endpoint can return trimmed entries and clients can fetch the full
 	// record back from /api/backend-traces/:id.
-	ID        string           `json:"id"`
-	Timestamp time.Time        `json:"timestamp"`
-	Duration  time.Duration    `json:"duration"`
-	Type      BackendTraceType `json:"type"`
-	ModelName string           `json:"model_name"`
-	Backend   string           `json:"backend"`
-	Summary   string           `json:"summary"`
+	ID        string             `json:"id"`
+	Timestamp time.Time          `json:"timestamp"`
+	Duration  time.Duration      `json:"duration"`
+	Status    BackendTraceStatus `json:"status,omitempty"`
+	Type      BackendTraceType   `json:"type"`
+	ModelName string             `json:"model_name"`
+	Backend   string             `json:"backend"`
+	Summary   string             `json:"summary"`
 	// Body is the full request payload sent to the backend, when one
 	// applies (currently: cloud-proxy passthrough forwards). Summary
 	// is a short preview for the trace list; Body is the full
@@ -82,6 +98,8 @@ var (
 	backendTraceDataPath string
 	backendTraceStore    *tracepersist.Store[BackendTrace]
 	backendTraceStoreKey string
+	backendInFlight      = make(map[string]BackendTrace)
+	backendMaxInFlight   = 1024
 )
 
 type backendTraceCommand struct {
@@ -107,7 +125,7 @@ func InitBackendTracingIfEnabled(maxItems, maxBodyBytes int) {
 	}
 	backendMu.Lock()
 	key := filepath.Join(backendTraceDataPath, strconv.Itoa(maxItems))
-	if backendTraceBuffer == nil || backendTraceStoreKey != key {
+	if backendTraceBuffer == nil || backendTraceStoreKey != key || (backendTraceStore != nil && backendTraceStore.Closed()) {
 		var store *tracepersist.Store[BackendTrace]
 		var restored []BackendTrace
 		if backendTraceDataPath != "" {
@@ -149,7 +167,7 @@ func InitBackendTracingIfEnabled(maxItems, maxBodyBytes int) {
 					continue
 				}
 				if command.store != nil {
-					if err := command.store.Append(command.trace.ID, *command.trace); err != nil {
+					if err := command.store.Append(command.trace.ID, *command.trace); err != nil && !errors.Is(err, tracepersist.ErrClosed) {
 						xlog.Warn("Failed to persist backend trace", "error", err)
 					}
 				}
@@ -169,6 +187,29 @@ func ConfigureBackendTracePersistence(dataPath string) {
 	backendMu.Unlock()
 }
 
+// ReleaseBackendTracePersistence keeps a later InitBackendTracingIfEnabled
+// from opening a store under dataPath again, e.g. from a backend call that
+// finishes after its application shut down. Another application's path is
+// left alone. Callers then close the open stores with tracepersist.CloseUnder.
+func ReleaseBackendTracePersistence(dataPath string) {
+	backendMu.Lock()
+	if backendTraceDataPath == dataPath {
+		backendTraceDataPath = ""
+	}
+	backendMu.Unlock()
+}
+
+// ConfigureBackendTraceMaxInFlight applies the process-wide admission ceiling
+// to backend work that can outlive the HTTP request which started it.
+func ConfigureBackendTraceMaxInFlight(max int) {
+	if max <= 0 {
+		max = 1024
+	}
+	backendMu.Lock()
+	backendMaxInFlight = max
+	backendMu.Unlock()
+}
+
 func advanceBackendTraceID(id string) {
 	n, err := strconv.ParseUint(id, 10, 64)
 	if err != nil {
@@ -178,7 +219,27 @@ func advanceBackendTraceID(id string) {
 	}
 }
 
-func RecordBackendTrace(t BackendTrace) {
+// RecordBackendTraceFor is RecordBackendTrace for the request of ctx. A
+// zero-retention request records nothing: a backend trace carries the
+// prompt and the output.
+func RecordBackendTraceFor(ctx context.Context, trace BackendTrace) {
+	if !privacy.Allows(ctx, privacy.StoreTrace) {
+		return
+	}
+	RecordBackendTrace(trace)
+}
+
+// BeginBackendTraceFor is BeginBackendTrace for the request of ctx. A
+// zero-retention request gets no trace and the empty ID; its summary would
+// show the start of the prompt in the Traces page.
+func BeginBackendTraceFor(ctx context.Context, t BackendTrace) string {
+	if !privacy.Allows(ctx, privacy.StoreTrace) {
+		return ""
+	}
+	return BeginBackendTrace(t)
+}
+
+func RecordBackendTrace(trace BackendTrace) {
 	backendMu.Lock()
 	maxBody := backendMaxBodyBytes
 	store := backendTraceStore
@@ -188,17 +249,61 @@ func RecordBackendTrace(t BackendTrace) {
 	// (Inf/NaN) that encoding/json cannot marshal. A single such value — e.g. a
 	// -Inf dBFS audio metric from a silent clip — would otherwise fail the whole
 	// /api/backend-traces response and blank the Traces UI.
-	if t.Data != nil {
-		t.Data = sanitizeData(t.Data, maxBody)
+	if trace.Data != nil {
+		trace.Data = sanitizeData(trace.Data, maxBody)
+	}
+	if trace.ID == "" {
+		trace.ID = strconv.FormatUint(backendTraceIDSeq.Add(1), 10)
+	}
+	if trace.Error != "" {
+		trace.Status = BackendTraceFailed
+	} else {
+		trace.Status = BackendTraceCompleted
+	}
+	backendMu.Lock()
+	delete(backendInFlight, trace.ID)
+	backendMu.Unlock()
+	select {
+	case backendLogChan <- backendTraceCommand{trace: &trace, store: store}:
+	default:
+		xlog.Warn("Backend trace channel full, dropping trace")
+	}
+}
+
+// BeginBackendTrace makes an operation visible before its backend call starts.
+// RecordBackendTrace completes the same record when passed the trace again.
+func BeginBackendTrace(t BackendTrace) string {
+	if t.Timestamp.IsZero() {
+		t.Timestamp = time.Now()
 	}
 	if t.ID == "" {
 		t.ID = strconv.FormatUint(backendTraceIDSeq.Add(1), 10)
 	}
-	select {
-	case backendLogChan <- backendTraceCommand{trace: &t, store: store}:
-	default:
-		xlog.Warn("Backend trace channel full, dropping trace")
+	t.Status = BackendTraceRunning
+
+	backendMu.Lock()
+	defer backendMu.Unlock()
+	if backendMaxInFlight > 0 && len(backendInFlight) >= backendMaxInFlight {
+		return ""
 	}
+	running := t
+	// Completion-only payloads may be mutated by producers while the request is
+	// running. The list and backend-log link only need this stable metadata.
+	running.Body = ""
+	running.Data = nil
+	backendInFlight[running.ID] = running
+	return running.ID
+}
+
+// CancelBackendTrace removes an operation that is represented by a different
+// completion trace, such as a model-load failure enriched by its caller.
+func CancelBackendTrace(id string) {
+	if id == "" {
+		return
+	}
+	backendMu.Lock()
+	delete(backendInFlight, id)
+	backendMu.Unlock()
 }
 
 // sanitizeData walks a trace Data map (recursing into nested maps and slices)
@@ -290,17 +395,22 @@ func sanitizeValue(v any, maxBytes int) (any, bool) {
 
 func GetBackendTraces() []BackendTrace {
 	backendMu.Lock()
-	if backendTraceBuffer == nil {
-		backendMu.Unlock()
-		return []BackendTrace{}
+	var ptrs []*BackendTrace
+	if backendTraceBuffer != nil {
+		ptrs = backendTraceBuffer.Values()
 	}
-	ptrs := backendTraceBuffer.Values()
+	running := make([]BackendTrace, 0, len(backendInFlight))
+	for _, t := range backendInFlight {
+		t.Duration = time.Since(t.Timestamp)
+		running = append(running, t)
+	}
 	backendMu.Unlock()
 
-	traces := make([]BackendTrace, len(ptrs))
-	for i, p := range ptrs {
-		traces[i] = *p
+	traces := make([]BackendTrace, 0, len(ptrs)+len(running))
+	for _, p := range ptrs {
+		traces = append(traces, *p)
 	}
+	traces = append(traces, running...)
 
 	slices.SortFunc(traces, func(a, b BackendTrace) int {
 		return b.Timestamp.Compare(a.Timestamp)

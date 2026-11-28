@@ -1,6 +1,7 @@
 package nodes
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,7 +23,6 @@ import (
 	"github.com/mudler/xlog"
 
 	"github.com/mudler/LocalAI/core/services/storage"
-	"github.com/mudler/LocalAI/pkg/httpclient"
 )
 
 // HTTPFileStager implements FileStager using HTTP for environments without S3.
@@ -30,7 +31,8 @@ import (
 type HTTPFileStager struct {
 	httpAddrFor     func(nodeID string) (string, error)
 	token           string
-	client          *http.Client
+	dialFor         WorkerNetDialerFor
+	clients         nodeClients
 	responseTimeout time.Duration // timeout waiting for server response after upload
 	maxRetries      int           // number of retry attempts for transient failures
 }
@@ -38,7 +40,8 @@ type HTTPFileStager struct {
 // NewHTTPFileStager creates a new HTTP file stager.
 // httpAddrFor should return the HTTP address (host:port) for the given node ID.
 // token is the registration token used for authentication.
-func NewHTTPFileStager(httpAddrFor func(nodeID string) (string, error), token string) *HTTPFileStager {
+// dialFor returns the dial function that reaches a given node's HTTP server.
+func NewHTTPFileStager(httpAddrFor func(nodeID string) (string, error), token string, dialFor WorkerNetDialerFor) *HTTPFileStager {
 	responseTimeout := 30 * time.Minute
 	if v := os.Getenv("LOCALAI_FILE_TRANSFER_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
@@ -53,32 +56,152 @@ func NewHTTPFileStager(httpAddrFor func(nodeID string) (string, error), token st
 		}
 	}
 
-	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 15 * time.Second, // aggressive keepalive for LAN transfers
-		}).DialContext,
-		ForceAttemptHTTP2:     false, // HTTP/2 flow control can stall large uploads
-		MaxIdleConns:          10,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		WriteBufferSize:       256 << 10, // 256 KB
-		ReadBufferSize:        256 << 10, // 256 KB
-	}
-
 	return &HTTPFileStager{
-		httpAddrFor: httpAddrFor,
-		token:       token,
-		// No Timeout set — for large uploads, http.Client.Timeout covers the
-		// entire request lifecycle including the body upload. If it fires
-		// mid-write, Go closes the connection causing "connection reset by peer"
-		// on the server. Instead we use ResponseHeaderTimeout on the transport
-		// to cover only the wait-for-server-response phase.
-		client:          httpclient.New(httpclient.WithTransport(transport)),
+		httpAddrFor:     httpAddrFor,
+		token:           token,
+		dialFor:         dialFor,
 		responseTimeout: responseTimeout,
 		maxRetries:      maxRetries,
 	}
+}
+
+// clientFor returns the HTTP client that reaches nodeID (see nodeClients).
+//
+// A stager with no dialer for the node cannot reach it. That is a route that does
+// not exist, and ErrNoRoute says so, where a nil function would panic at the
+// first transfer.
+func (h *HTTPFileStager) clientFor(nodeID string) (*http.Client, error) {
+	// No Timeout is set on the client: for large uploads, http.Client.Timeout
+	// covers the entire request lifecycle including the body upload. If it fires
+	// mid-write, Go closes the connection causing "connection reset by peer" on
+	// the server. Instead we use ResponseHeaderTimeout on the transport to cover
+	// only the wait-for-server-response phase.
+	return h.clients.get(nodeID, func() (*http.Transport, error) {
+		if h.dialFor == nil {
+			return nil, fmt.Errorf("file transfer to node %s: no dialer is configured: %w", nodeID, ErrNoRoute)
+		}
+		dial := h.dialFor(nodeID)
+		if dial == nil {
+			return nil, fmt.Errorf("file transfer to node %s: no dialer for the node: %w", nodeID, ErrNoRoute)
+		}
+		return &http.Transport{
+			DialContext:           dial,
+			ForceAttemptHTTP2:     false, // HTTP/2 flow control can stall large uploads
+			MaxIdleConns:          10,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			WriteBufferSize:       256 << 10, // 256 KB
+			ReadBufferSize:        256 << 10, // 256 KB
+		}, nil
+	})
+}
+
+// do sends a request to the HTTP server of nodeID.
+func (h *HTTPFileStager) do(nodeID string, req *http.Request) (*http.Response, error) {
+	client, err := h.clientFor(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+
+// ForgetNode drops the client of a node that left, and closes the idle streams
+// that its transport holds. Without it the map grows by one client for every
+// worker that ever connected, and a stream of a tunnel that is gone stays open.
+// It is safe on a nil receiver.
+func (h *HTTPFileStager) ForgetNode(nodeID string) {
+	if h != nil {
+		h.clients.forget(nodeID)
+	}
+}
+
+// Close drops the client of every node and closes the idle streams that their
+// transports hold. It is safe on a nil receiver and may be called twice.
+func (h *HTTPFileStager) Close() {
+	if h != nil {
+		h.clients.closeAll()
+	}
+}
+
+// ReleaseRemote removes one exact ephemeral key from a backend node.
+func (h *HTTPFileStager) ReleaseRemote(ctx context.Context, nodeID, key string) error {
+	if err := validateEphemeralReleaseKey(key); err != nil {
+		return err
+	}
+	addr, err := h.httpAddrFor(nodeID)
+	if err != nil {
+		return fmt.Errorf("resolving HTTP address for node %s: %w", nodeID, err)
+	}
+	releaseURL := (&url.URL{Scheme: "http", Host: addr, Path: "/v1/files/" + key}).String()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, releaseURL, nil)
+	if err != nil {
+		return fmt.Errorf("creating release request for %q: %w", key, err)
+	}
+	if h.token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	resp, err := h.do(nodeID, req)
+	if err != nil {
+		return fmt.Errorf("releasing %q from node %s: %w", key, nodeID, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("releasing %q from node %s: status %d: %s", key, nodeID, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// ReleaseRemoteRequest removes one inference's staged inputs with one HTTP
+// request. Older workers return 404 for the batch endpoint, so the client
+// retries through the exact-key API during rolling upgrades.
+func (h *HTTPFileStager) ReleaseRemoteRequest(ctx context.Context, nodeID, requestID string, keys []string) error {
+	if err := validateEphemeralRequestRelease(requestID, keys); err != nil {
+		return err
+	}
+	addr, err := h.httpAddrFor(nodeID)
+	if err != nil {
+		return fmt.Errorf("resolving HTTP address for node %s: %w", nodeID, err)
+	}
+	payload, err := json.Marshal(struct {
+		RequestID string `json:"request_id"`
+	}{RequestID: requestID})
+	if err != nil {
+		return fmt.Errorf("encoding request release: %w", err)
+	}
+	releaseURL := (&url.URL{Scheme: "http", Host: addr, Path: "/v1/files-release"}).String()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, releaseURL, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("creating request release: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if h.token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	resp, err := h.do(nodeID, req)
+	if err != nil {
+		return fmt.Errorf("releasing request inputs from node %s: %w", nodeID, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return h.releaseRemoteKeys(ctx, nodeID, keys)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("releasing request inputs from node %s: status %d: %s", nodeID, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func (h *HTTPFileStager) releaseRemoteKeys(ctx context.Context, nodeID string, keys []string) error {
+	var releaseErrors []error
+	for _, key := range keys {
+		if err := h.ReleaseRemote(ctx, nodeID, key); err != nil {
+			releaseErrors = append(releaseErrors, err)
+		}
+	}
+	return errors.Join(releaseErrors...)
 }
 
 func (h *HTTPFileStager) EnsureRemote(ctx context.Context, nodeID, localPath, key string) (string, error) {
@@ -88,9 +211,16 @@ func (h *HTTPFileStager) EnsureRemote(ctx context.Context, nodeID, localPath, ke
 	if err != nil {
 		return "", fmt.Errorf("resolving HTTP address for node %s: %w", nodeID, err)
 	}
+	// Fetched once per call so every retry reuses the same connection pool.
+	client, err := h.clientFor(nodeID)
+	if err != nil {
+		return "", err
+	}
 
 	// Probe: check if the remote already has the file with matching content hash.
-	if remotePath, ok := h.probeExisting(ctx, addr, localPath, key); ok {
+	if remotePath, ok, probeErr := h.probeExisting(ctx, client, addr, localPath, key); probeErr != nil {
+		return "", fmt.Errorf("claiming existing file on node %s: %w", nodeID, probeErr)
+	} else if ok {
 		xlog.Info("Upload skipped (file already exists with matching hash)", "node", nodeID, "key", key, "remotePath", remotePath)
 		return remotePath, nil
 	}
@@ -148,9 +278,9 @@ func (h *HTTPFileStager) EnsureRemote(ctx context.Context, nodeID, localPath, ke
 		// matching ours unlocks resume from the reported size; any other
 		// outcome (missing file, hash mismatch, partial-of-different-file)
 		// resets to 0 and uploads the entire file.
-		startOffset := h.resumeOffset(resumeCtx, addr, key, localHash, fileSize)
+		startOffset := h.resumeOffset(resumeCtx, client, addr, key, localHash, fileSize)
 
-		result, err := h.doUpload(ctx, resumeCtx, addr, nodeID, localPath, key, url, fileSize, startOffset, localHash)
+		result, err := h.doUpload(ctx, resumeCtx, client, addr, nodeID, localPath, key, url, fileSize, startOffset, localHash)
 		if err == nil {
 			if attempt > 1 {
 				xlog.Info("File upload succeeded after retry", "node", nodeID, "file", filepath.Base(localPath), "attempt", attempt)
@@ -237,7 +367,7 @@ func nextBackoff(attempt int) time.Duration {
 // different target hash). It returns the server-reported size when the
 // server's X-Target-SHA256 matches our expected final hash AND the size is
 // strictly less than the local file size.
-func (h *HTTPFileStager) resumeOffset(ctx context.Context, addr, key, localHash string, fileSize int64) int64 {
+func (h *HTTPFileStager) resumeOffset(ctx context.Context, client *http.Client, addr, key, localHash string, fileSize int64) int64 {
 	if localHash == "" || fileSize <= 0 {
 		return 0
 	}
@@ -249,7 +379,7 @@ func (h *HTTPFileStager) resumeOffset(ctx context.Context, addr, key, localHash 
 	if h.token != "" {
 		req.Header.Set("Authorization", "Bearer "+h.token)
 	}
-	resp, err := h.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0
 	}
@@ -282,12 +412,12 @@ func (h *HTTPFileStager) resumeOffset(ctx context.Context, addr, key, localHash 
 // the bytes from startOffset to fileSize-1. The outerCtx is the long-lived
 // resume budget; reqCtx is what's bound to the request (currently the same as
 // the parent ctx, since http.Client doesn't expose a per-request timeout).
-func (h *HTTPFileStager) doUpload(ctx, outerCtx context.Context, addr, nodeID, localPath, key, url string, fileSize, startOffset int64, expectedHash string) (string, error) {
+func (h *HTTPFileStager) doUpload(ctx, outerCtx context.Context, client *http.Client, addr, nodeID, localPath, key, url string, fileSize, startOffset int64, expectedHash string) (string, error) {
 	if startOffset < 0 || startOffset > fileSize {
 		startOffset = 0
 	}
 
-	f, err := os.Open(localPath)
+	f, err := os.Open(localPath) // #nosec G304 -- localPath is the file the frontend is staging to a worker, chosen by its own caller, never a request value
 	if err != nil {
 		return "", fmt.Errorf("opening local file %s: %w", localPath, err)
 	}
@@ -337,7 +467,7 @@ func (h *HTTPFileStager) doUpload(ctx, outerCtx context.Context, addr, nodeID, l
 		req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", startOffset, fileSize-1, fileSize))
 	}
 
-	resp, err := h.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		xlog.Error("File upload failed", "node", nodeID, "file", filepath.Base(localPath),
 			"size", humanFileSize(fileSize), "offset", startOffset, "error", err)
@@ -439,33 +569,34 @@ func isTransientError(err error) bool {
 
 // probeExisting sends a HEAD request to check if the remote already has the
 // file with a matching SHA-256 hash. Returns the remote path and true if the
-// upload can be skipped. Any errors (including 405 from older servers) silently
-// fall through so the caller proceeds with a normal PUT.
-func (h *HTTPFileStager) probeExisting(ctx context.Context, addr, localPath, key string) (string, bool) {
+// upload can be skipped. HEAD and hash errors fall through to a normal PUT.
+// Matching ephemeral files are claimed first; a 404 or 405 claim response
+// identifies an older worker and also falls through to PUT.
+func (h *HTTPFileStager) probeExisting(ctx context.Context, client *http.Client, addr, localPath, key string) (string, bool, error) {
 	url := fmt.Sprintf("http://%s/v1/files/%s", addr, key)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 	if err != nil {
-		return "", false
+		return "", false, nil
 	}
 	if h.token != "" {
 		req.Header.Set("Authorization", "Bearer "+h.token)
 	}
 
-	resp, err := h.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return "", false
+		return "", false, nil
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", false
+		return "", false, nil
 	}
 
 	remotePath := resp.Header.Get(HeaderLocalPath)
 	remoteHash := resp.Header.Get(HeaderContentSHA256)
 	if remotePath == "" || remoteHash == "" {
-		return "", false
+		return "", false, nil
 	}
 
 	// A 200 with a content hash is proof the worker is alive and serving right
@@ -475,14 +606,53 @@ func (h *HTTPFileStager) probeExisting(ctx context.Context, addr, localPath, key
 
 	localHash, err := hashLocalCached(ctx, localPath)
 	if err != nil {
-		return "", false
+		return "", false, nil
 	}
 
 	if localHash != remoteHash {
-		return "", false
+		return "", false, nil
 	}
 
-	return remotePath, true
+	if strings.HasPrefix(key, "ephemeral/") {
+		claimed, err := h.claimExisting(ctx, client, addr, key)
+		if err != nil {
+			return "", false, err
+		}
+		if !claimed {
+			return "", false, nil
+		}
+	}
+
+	return remotePath, true, nil
+}
+
+func (h *HTTPFileStager) claimExisting(ctx context.Context, client *http.Client, addr, key string) (bool, error) {
+	claimURL := (&url.URL{
+		Scheme:   "http",
+		Host:     addr,
+		Path:     "/v1/files/" + key,
+		RawQuery: "claim=1",
+	}).String()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, claimURL, nil)
+	if err != nil {
+		return false, fmt.Errorf("creating claim request for %q: %w", key, err)
+	}
+	if h.token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("claiming %q: %w", key, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return false, nil
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return false, fmt.Errorf("claiming %q: status %d: %s", key, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return true, nil
 }
 
 // hashChunkSize is how much of a file is hashed between activity ticks and
@@ -508,7 +678,7 @@ const hashChunkSize = 1 << 20
 // proved the worker was serving, and the absolute cap still bounds the whole
 // hold regardless.
 func hashFileWithActivity(ctx context.Context, path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- path is the local file the frontend is staging, chosen by its own caller, never a request value
 	if err != nil {
 		return "", err
 	}
@@ -553,7 +723,7 @@ func hashLocalCached(ctx context.Context, path string) (string, error) {
 		return "", err
 	}
 	if sidecarStat, err := os.Stat(sidecar); err == nil && !sidecarStat.ModTime().Before(fileStat.ModTime()) {
-		if data, err := os.ReadFile(sidecar); err == nil {
+		if data, err := os.ReadFile(sidecar); err == nil { // #nosec G304 -- sidecar is the staged file's own path plus a fixed suffix
 			cached := strings.TrimSpace(string(data))
 			if len(cached) == 64 {
 				return cached, nil
@@ -565,7 +735,7 @@ func hashLocalCached(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(sidecar, []byte(hashHex), 0640); err != nil {
+	if err := os.WriteFile(sidecar, []byte(hashHex), 0640); err != nil { // #nosec G306 -- group-readable like the staged file it describes; it holds only a hash
 		xlog.Warn("Failed to write hash sidecar", "path", sidecar, "error", err)
 	}
 	return hashHex, nil
@@ -652,7 +822,7 @@ func (h *HTTPFileStager) FetchRemote(ctx context.Context, nodeID, remotePath, lo
 	// relative key is already correct.
 	key := remotePath
 	if !strings.HasPrefix(remotePath, storage.ModelKeyPrefix) && !strings.HasPrefix(remotePath, storage.DataKeyPrefix) {
-		key = filepath.Base(remotePath)
+		key = remoteBase(remotePath)
 	}
 	return h.FetchRemoteByKey(ctx, nodeID, key, localDst)
 }
@@ -680,7 +850,7 @@ func (h *HTTPFileStager) FetchRemoteByKey(ctx context.Context, nodeID, key, loca
 		req.Header.Set("Authorization", "Bearer "+h.token)
 	}
 
-	resp, err := h.client.Do(req)
+	resp, err := h.do(nodeID, req)
 	if err != nil {
 		return fmt.Errorf("downloading from node %s: %w", nodeID, err)
 	}
@@ -691,7 +861,7 @@ func (h *HTTPFileStager) FetchRemoteByKey(ctx context.Context, nodeID, key, loca
 		return fmt.Errorf("download from node %s failed with status %d: %s", nodeID, resp.StatusCode, string(body))
 	}
 
-	f, err := os.Create(localDst)
+	f, err := os.Create(localDst) // #nosec G304 -- localDst is the destination chosen by the frontend's own caller, never a request value
 	if err != nil {
 		return fmt.Errorf("creating local file %s: %w", localDst, err)
 	}
@@ -711,7 +881,7 @@ func (h *HTTPFileStager) FetchRemoteByKey(ctx context.Context, nodeID, key, loca
 
 	written, err := io.Copy(f, src)
 	if err != nil {
-		os.Remove(localDst)
+		_ = os.Remove(localDst) // best-effort cleanup of the partial file; the write error is what gets reported
 		return fmt.Errorf("writing to %s: %w", localDst, err)
 	}
 
@@ -736,7 +906,7 @@ func (h *HTTPFileStager) AllocRemoteTemp(ctx context.Context, nodeID string) (st
 		req.Header.Set("Authorization", "Bearer "+h.token)
 	}
 
-	resp, err := h.client.Do(req)
+	resp, err := h.do(nodeID, req)
 	if err != nil {
 		return "", fmt.Errorf("allocating temp file on node %s: %w", nodeID, err)
 	}
@@ -777,7 +947,7 @@ func (h *HTTPFileStager) ListRemoteDir(ctx context.Context, nodeID, keyPrefix st
 		req.Header.Set("Authorization", "Bearer "+h.token)
 	}
 
-	resp, err := h.client.Do(req)
+	resp, err := h.do(nodeID, req)
 	if err != nil {
 		return nil, fmt.Errorf("listing dir on node %s: %w", nodeID, err)
 	}

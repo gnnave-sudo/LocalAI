@@ -38,8 +38,8 @@ inline nlohmann::ordered_json normalize_message_content(const std::string& role,
                 content_val = parsed.dump();
             }
             // arrays / scalars: keep the original plain-text string as-is
-        } catch (const nlohmann::ordered_json::parse_error&) {
-            // Not JSON, already the plain string
+        } catch (const nlohmann::ordered_json::exception&) {
+            // Not valid JSON (or e.g. out_of_range on overflowing numeric prefixes like bare SHA digests): keep the plain string
         }
     }
     return content_val;
@@ -52,14 +52,15 @@ inline nlohmann::ordered_json normalize_message_content(const std::string& role,
 // (#7528). A multimodal user message legitimately carries a typed-part array
 // ({type:text}, {type:image_url}, ...), which must be left intact. Shared by the
 // streaming and non-streaming paths so this invariant cannot drift between them.
-inline void normalize_template_message(nlohmann::ordered_json& msg) {
+template <typename Json>
+inline void normalize_template_message(Json& msg) {
     if (!msg.contains("content")) {
         msg["content"] = ""; // templates expect the field to exist
         return;
     }
-    nlohmann::ordered_json& content = msg["content"];
+    auto& content = msg["content"];
     const std::string role = (msg.contains("role") && msg["role"].is_string())
-                                 ? msg["role"].get<std::string>()
+                                 ? msg["role"].template get<std::string>()
                                  : std::string();
     if (content.is_null()) {
         content = ""; // #7324: null would crash content[:N] slicing
@@ -101,7 +102,11 @@ inline void append_media_parts(nlohmann::ordered_json& content_array,
         nlohmann::ordered_json image_chunk;
         image_chunk["type"] = "image_url";
         nlohmann::ordered_json image_url;
-        image_url["url"] = "data:image/jpeg;base64," + img;
+        if (img.rfind("data:", 0) == 0) {
+            image_url["url"] = img;
+        } else {
+            image_url["url"] = "data:image/jpeg;base64," + img;
+        }
         image_chunk["image_url"] = image_url;
         content_array.push_back(image_chunk);
     }
@@ -181,8 +186,8 @@ inline nlohmann::ordered_json build_reconstructed_message(const ReconstructedMes
                 (msg_json["content"].is_string() && msg_json["content"].get<std::string>().empty())) {
                 msg_json["content"] = " ";
             }
-        } catch (const nlohmann::ordered_json::parse_error&) {
-            // Malformed tool_calls JSON: leave content as-is (prior behavior).
+        } catch (const nlohmann::ordered_json::exception&) {
+            // Malformed or out-of-range tool_calls JSON: leave content as-is (prior behavior).
         }
     }
 

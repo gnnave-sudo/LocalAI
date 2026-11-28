@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/labstack/echo/v4"
@@ -16,29 +17,39 @@ import (
 )
 
 const (
-	contextKeyUser   = "auth_user"
-	contextKeyRole   = "auth_role"
-	contextKeyAPIKey = "auth_apikey"
-	contextKeySource = "auth_source"
+	contextKeyUser                = "auth_user"
+	contextKeyRole                = "auth_role"
+	contextKeyAPIKey              = "auth_apikey" // #nosec G101 -- the name of a request context key, not a credential
+	contextKeySource              = "auth_source"
+	contextKeyHeaderAuthenticated = "auth_header_authenticated"
 )
 
 // Middleware returns an Echo middleware that handles authentication.
 //
 // Resolution order:
 //  1. If auth not enabled AND no legacy API keys → pass through
-//  2. Skip auth for exempt paths (PathWithoutAuth + /api/auth/)
-//  3. If auth enabled (db != nil):
+//  2. If auth enabled (db != nil):
 //     a. Try "session" cookie → DB lookup
 //     b. Try Authorization: Bearer → session ID, then user API key
 //     c. Try x-api-key / xi-api-key → user API key
 //     d. Try "token" cookie → legacy API key check
 //     e. Check all extracted keys against legacy ApiKeys → synthetic admin
-//  4. If auth not enabled → delegate to legacy API key validation
-//  5. If no auth found for /api/ or /v1/ paths → 401
-//  6. Otherwise pass through (static assets, UI pages, etc.)
+//  3. If auth not enabled → delegate to legacy API key validation
+//  4. Allow authenticated requests, public routes, PathWithoutAuth overrides,
+//     and route groups that apply alternative authentication
+//  5. Apply the legacy GET regex override when configured
+//  6. Deny every other request
 func Middleware(db *gorm.DB, appConfig *config.ApplicationConfig) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
+			// An in-process caller (see WithInternalUser) is already authenticated.
+			if u, ok := internalUser(c.Request().Context()); ok {
+				c.Set(contextKeyUser, u)
+				c.Set(contextKeyRole, u.Role)
+				c.Set(contextKeySource, UsageSourceChats)
+				return next(c)
+			}
+
 			authEnabled := db != nil
 			hasLegacyKeys := len(appConfig.ApiKeys) > 0
 
@@ -48,7 +59,6 @@ func Middleware(db *gorm.DB, appConfig *config.ApplicationConfig) echo.Middlewar
 			}
 
 			path := c.Request().URL.Path
-			exempt := isExemptPath(path, appConfig)
 			authenticated := false
 
 			// 2. Try to authenticate (populates user in context if possible)
@@ -58,6 +68,11 @@ func Middleware(db *gorm.DB, appConfig *config.ApplicationConfig) echo.Middlewar
 					c.Set(contextKeyUser, user)
 					c.Set(contextKeyRole, user.Role)
 					authenticated = true
+					// A paired client's key is a device acting for its owner, not
+					// the person being active.
+					if key, ok := c.Get(contextKeyAPIKey).(*UserAPIKey); !ok || !key.IsClientKey() {
+						TouchLastActive(db, user)
+					}
 
 					// Session rotation for cookie-based sessions
 					if session, ok := c.Get("_auth_session").(*Session); ok {
@@ -78,31 +93,41 @@ func Middleware(db *gorm.DB, appConfig *config.ApplicationConfig) echo.Middlewar
 					c.Set(contextKeyUser, syntheticUser)
 					c.Set(contextKeyRole, RoleAdmin)
 					c.Set(contextKeySource, UsageSourceLegacy)
+					for _, name := range []string{"Authorization", "X-Api-Key", "Xi-Api-Key"} {
+						if value := c.Request().Header.Get(name); value != "" {
+							c.Set(contextKeyTicketCredential, ticketCredential{name, value})
+							break
+						}
+					}
+					if c.Get(contextKeyTicketCredential) == nil {
+						if cookie, err := c.Cookie("token"); err == nil {
+							c.Set(contextKeyTicketCredential, ticketCredential{"Cookie", cookie.String()})
+						}
+					}
+					c.Set(contextKeyHeaderAuthenticated, extractHeaderKey(c) != "")
 					authenticated = true
 				}
 			}
 
-			// 4. If authenticated or exempt path, proceed
-			if authenticated || exempt {
+			// 4. Public rules are evaluated after authentication so public handlers
+			// can still observe a valid user when credentials are supplied.
+			public := isPublicRequest(c)
+			overridden := isExemptPath(path, appConfig)
+			alternativeAuth := usesAlternativeAuthentication(path)
+			if authenticated || public || overridden || alternativeAuth {
 				return next(c)
 			}
 
-			// 5. Require auth for API paths
-			if isAPIPath(path) {
-				// Check GET exemptions for legacy keys
-				if hasLegacyKeys && appConfig.DisableApiKeyRequirementForHttpGet && c.Request().Method == http.MethodGet {
-					for _, rx := range appConfig.HttpGetExemptedEndpoints {
-						if rx.MatchString(c.Path()) {
-							return next(c)
-						}
+			// 5. Check GET exemptions for legacy keys.
+			if hasLegacyKeys && appConfig.DisableApiKeyRequirementForHttpGet && c.Request().Method == http.MethodGet {
+				for _, rx := range appConfig.HttpGetExemptedEndpoints {
+					if rx.MatchString(c.Path()) {
+						return next(c)
 					}
 				}
-				return authError(c, appConfig)
 			}
 
-			// 6. Non-API paths (UI, static assets) pass through.
-			// The React UI handles login redirects client-side.
-			return next(c)
+			return authError(c, appConfig)
 		}
 	}
 }
@@ -178,7 +203,7 @@ func RequireFeature(db *gorm.DB, feature string) echo.MiddlewareFunc {
 			}
 			val, exists := perm.Permissions[feature]
 			if !exists {
-				if !isDefaultOnFeature(feature) {
+				if !isDefaultOnFeature(db, feature) {
 					return c.JSON(http.StatusForbidden, schema.ErrorResponse{
 						Error: &schema.APIError{
 							Message: "feature not enabled for your account",
@@ -230,6 +255,29 @@ func GetSource(c echo.Context) string {
 	return s
 }
 
+// routeFeatureLookups splits the registry into two maps keyed "METHOD:pattern":
+// the feature a user needs and the client feature a client key needs. A client
+// row of a shared feature does not gate users. A client row of any other
+// client feature gates users too when the route has no user row, so a user
+// session cannot use a route that belongs to client keys.
+func routeFeatureLookups(registry []RouteFeature) (user, client map[string]string) {
+	user, client = map[string]string{}, map[string]string{}
+	for _, rf := range registry {
+		key := rf.Method + ":" + rf.Pattern
+		if IsClientFeature(rf.Feature) {
+			client[key] = rf.Feature
+		} else {
+			user[key] = rf.Feature
+		}
+	}
+	for key, f := range client {
+		if _, has := user[key]; !has && !slices.Contains(sharedClientFeatures, f) {
+			user[key] = f
+		}
+	}
+	return user, client
+}
+
 // RequireRouteFeature returns a global middleware that checks the user has access
 // to the feature required by the matched route. It uses the RouteFeatureRegistry
 // to look up the required feature for each route pattern + HTTP method.
@@ -238,11 +286,7 @@ func RequireRouteFeature(db *gorm.DB) echo.MiddlewareFunc {
 	if db == nil {
 		return NoopMiddleware()
 	}
-	// Pre-build lookup map: "METHOD:pattern" -> feature
-	lookup := map[string]string{}
-	for _, rf := range RouteFeatureRegistry {
-		lookup[rf.Method+":"+rf.Pattern] = rf.Feature
-	}
+	lookup, clientLookup := routeFeatureLookups(RouteFeatureRegistry)
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			path := c.Path() // Echo route pattern (e.g. "/v1/engines/:model/completions")
@@ -250,6 +294,32 @@ func RequireRouteFeature(db *gorm.DB) echo.MiddlewareFunc {
 			feature := lookup[method+":"+path]
 			if feature == "" {
 				feature = lookup["*:"+path]
+			}
+			clientFeature := clientLookup[method+":"+path]
+			if clientFeature == "" {
+				clientFeature = clientLookup["*:"+path]
+			}
+			// A client key is deny by default: it passes only a registered route
+			// whose feature is in its allow-list. An unregistered route, a user
+			// feature and a feature the key does not hold are all refused.
+			// A public route ignores the credential, so a client that still sends
+			// its key can pair again and a probe can read the health routes.
+			// OPTIONS is the exception: it is public so that a browser preflight,
+			// which carries no credential, reaches the CORS middleware. A request
+			// that does carry a client key is no preflight, and a route that a
+			// later change registers for every method (Any) would otherwise
+			// answer it. It takes the same deny-by-default path as any other.
+			if ck := ClientKey(c); ck != nil && (method == http.MethodOptions || !isPublicRequest(c)) {
+				if clientFeature == "" || !ck.ClientAllows(clientFeature) {
+					return c.JSON(http.StatusForbidden, schema.ErrorResponse{
+						Error: &schema.APIError{
+							Message: "this credential cannot use this route",
+							Code:    http.StatusForbidden,
+							Type:    "authorization_error",
+						},
+					})
+				}
+				return next(c)
 			}
 			if feature == "" {
 				return next(c) // no restriction for this route
@@ -273,7 +343,7 @@ func RequireRouteFeature(db *gorm.DB) echo.MiddlewareFunc {
 			}
 			val, exists := perm.Permissions[feature]
 			if !exists {
-				if !isDefaultOnFeature(feature) {
+				if !isDefaultOnFeature(db, feature) {
 					return c.JSON(http.StatusForbidden, schema.ErrorResponse{
 						Error: &schema.APIError{
 							Message: "feature not enabled for your account: " + feature,
@@ -311,6 +381,11 @@ func RequireModelAccess(db *gorm.DB) echo.MiddlewareFunc {
 				return next(c)
 			}
 			if user.Role == RoleAdmin {
+				return next(c)
+			}
+			// Client routes name no model, and the body of a client request is
+			// read once, with a limit, by the client proxy.
+			if ClientKey(c) != nil {
 				return next(c)
 			}
 
@@ -399,6 +474,11 @@ func RequireQuota(db *gorm.DB) echo.MiddlewareFunc {
 	// should count toward quota. Mirrors RequireRouteFeature's approach.
 	inferenceRoutes := map[string]bool{}
 	for _, rf := range RouteFeatureRegistry {
+		// A row of a shared client feature adds a way in for a client key; it
+		// is not a modality of a user (GET /v1/models has no user row).
+		if slices.Contains(sharedClientFeatures, rf.Feature) {
+			continue
+		}
 		inferenceRoutes[rf.Method+":"+rf.Pattern] = true
 	}
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
@@ -414,7 +494,7 @@ func RequireQuota(db *gorm.DB) echo.MiddlewareFunc {
 			if user == nil {
 				return next(c)
 			}
-			if user.Role == RoleAdmin {
+			if user.Role == RoleAdmin || ClientKey(c) != nil {
 				return next(c)
 			}
 
@@ -456,9 +536,10 @@ func tryAuthenticate(c echo.Context, db *gorm.DB, appConfig *config.ApplicationC
 
 	// a. Session cookie -> web UI
 	if cookie, err := c.Cookie(sessionCookie); err == nil && cookie.Value != "" {
-		if user, session := ValidateSession(db, cookie.Value, hmacSecret); user != nil {
+		if user, session := ValidateRequestSession(c.Request().Context(), db, cookie.Value, hmacSecret); user != nil {
 			// Store session for rotation check in middleware
 			c.Set("_auth_session", session)
+			c.Set(contextKeyTicketCredential, ticketCredential{"Cookie", cookie.String()})
 			c.Set(contextKeySource, UsageSourceWeb)
 			return user
 		}
@@ -470,45 +551,74 @@ func tryAuthenticate(c echo.Context, db *gorm.DB, appConfig *config.ApplicationC
 		token := strings.TrimPrefix(authHeader, "Bearer ")
 
 		// b1. Session token via Bearer -> still web UI
-		if user, _ := ValidateSession(db, token, hmacSecret); user != nil {
+		if user, _ := ValidateRequestSession(c.Request().Context(), db, token, hmacSecret); user != nil {
+			c.Set(contextKeyHeaderAuthenticated, true)
+			c.Set(contextKeyTicketCredential, ticketCredential{"Authorization", authHeader})
 			c.Set(contextKeySource, UsageSourceWeb)
 			return user
 		}
 
 		// b2. Named API key
-		if key, err := ValidateAPIKey(db, token, hmacSecret); err == nil {
+		if key, err := ValidateCredentialKey(db, token, hmacSecret); err == nil {
+			c.Set(contextKeyHeaderAuthenticated, true)
+			c.Set(contextKeyTicketCredential, ticketCredential{"Authorization", authHeader})
 			c.Set(contextKeySource, UsageSourceAPIKey)
 			c.Set(contextKeyAPIKey, key)
-			return &key.User
+			return keyUser(key)
 		}
 	}
 
 	// c. x-api-key / xi-api-key -> named API key
 	for _, header := range []string{"x-api-key", "xi-api-key"} {
 		if k := c.Request().Header.Get(header); k != "" {
-			if apiKey, err := ValidateAPIKey(db, k, hmacSecret); err == nil {
+			if apiKey, err := ValidateCredentialKey(db, k, hmacSecret); err == nil {
+				c.Set(contextKeyHeaderAuthenticated, true)
+				c.Set(contextKeyTicketCredential, ticketCredential{header, k})
 				c.Set(contextKeySource, UsageSourceAPIKey)
 				c.Set(contextKeyAPIKey, apiKey)
-				return &apiKey.User
+				return keyUser(apiKey)
 			}
 		}
 	}
 
 	// d. token cookie -> named API key
 	if cookie, err := c.Cookie("token"); err == nil && cookie.Value != "" {
-		if key, err := ValidateAPIKey(db, cookie.Value, hmacSecret); err == nil {
+		if key, err := ValidateCredentialKey(db, cookie.Value, hmacSecret); err == nil {
 			c.Set(contextKeySource, UsageSourceAPIKey)
+			c.Set(contextKeyTicketCredential, ticketCredential{"Cookie", cookie.String()})
 			c.Set(contextKeyAPIKey, key)
-			return &key.User
+			return keyUser(key)
 		}
 	}
 
 	return nil
 }
 
-// extractKey extracts an API key from the request (all sources).
+// keyUser returns the identity a key authenticates as. A user key is its
+// owner. A client key is the owner's record with the role of an ordinary user,
+// whatever the owner is, so that no admin check passes for a client even if a
+// route forgot its client gate.
+func keyUser(k *UserAPIKey) *User {
+	if !k.IsClientKey() {
+		return &k.User
+	}
+	u := k.User
+	u.Role = RoleUser
+	return &u
+}
+
+// extractKey extracts an API key from headers, falling back to the token cookie.
 func extractKey(c echo.Context) string {
-	// Authorization header
+	if key := extractHeaderKey(c); key != "" || c.Request().Header.Get("Authorization") != "" {
+		return key
+	}
+	if cookie, err := c.Cookie("token"); err == nil && cookie.Value != "" {
+		return cookie.Value
+	}
+	return ""
+}
+
+func extractHeaderKey(c echo.Context) string {
 	auth := c.Request().Header.Get("Authorization")
 	if strings.HasPrefix(auth, "Bearer ") {
 		return strings.TrimPrefix(auth, "Bearer ")
@@ -516,23 +626,10 @@ func extractKey(c echo.Context) string {
 	if auth != "" {
 		return auth
 	}
-
-	// x-api-key
 	if key := c.Request().Header.Get("x-api-key"); key != "" {
 		return key
 	}
-
-	// xi-api-key
-	if key := c.Request().Header.Get("xi-api-key"); key != "" {
-		return key
-	}
-
-	// token cookie
-	if cookie, err := c.Cookie("token"); err == nil && cookie.Value != "" {
-		return cookie.Value
-	}
-
-	return ""
+	return c.Request().Header.Get("xi-api-key")
 }
 
 // isValidLegacyKey checks if the key matches any configured API key
@@ -548,23 +645,6 @@ func isValidLegacyKey(key string, appConfig *config.ApplicationConfig) bool {
 
 // isExemptPath returns true if the path should skip authentication.
 func isExemptPath(path string, appConfig *config.ApplicationConfig) bool {
-	// Auth endpoints are always public
-	if strings.HasPrefix(path, "/api/auth/") {
-		return true
-	}
-
-	// Node self-service endpoints — authenticated via registration token, not global auth.
-	// Only exempt the specific known endpoints, not the entire prefix.
-	if strings.HasPrefix(path, "/api/node/") {
-		if path == "/api/node/register" ||
-			strings.HasSuffix(path, "/heartbeat") ||
-			strings.HasSuffix(path, "/drain") ||
-			strings.HasSuffix(path, "/deregister") {
-			return true
-		}
-	}
-
-	// Check configured exempt paths
 	for _, p := range appConfig.PathWithoutAuth {
 		if strings.HasPrefix(path, p) {
 			return true
@@ -572,32 +652,6 @@ func isExemptPath(path string, appConfig *config.ApplicationConfig) bool {
 	}
 
 	return false
-}
-
-// isAPIPath returns true for paths that always require authentication.
-func isAPIPath(path string) bool {
-	return strings.HasPrefix(path, "/api/") ||
-		strings.HasPrefix(path, "/v1/") ||
-		strings.HasPrefix(path, "/models/") ||
-		strings.HasPrefix(path, "/backends/") ||
-		strings.HasPrefix(path, "/backend/") ||
-		strings.HasPrefix(path, "/tts") ||
-		strings.HasPrefix(path, "/vad") ||
-		strings.HasPrefix(path, "/video") ||
-		strings.HasPrefix(path, "/3d/") ||
-		strings.HasPrefix(path, "/stores/") ||
-		strings.HasPrefix(path, "/system") ||
-		strings.HasPrefix(path, "/ws/") ||
-		strings.HasPrefix(path, "/generated-") ||
-		strings.HasPrefix(path, "/chat/") ||
-		strings.HasPrefix(path, "/completions") ||
-		strings.HasPrefix(path, "/edits") ||
-		strings.HasPrefix(path, "/embeddings") ||
-		strings.HasPrefix(path, "/audio/") ||
-		strings.HasPrefix(path, "/images/") ||
-		strings.HasPrefix(path, "/messages") ||
-		strings.HasPrefix(path, "/responses") ||
-		path == "/metrics"
 }
 
 // authError returns an appropriate error response.
@@ -626,4 +680,10 @@ func authError(c echo.Context, appConfig *config.ApplicationConfig) error {
 			Type:    "invalid_request_error",
 		},
 	})
+}
+
+// HeaderAuthenticated reports validation of an explicitly supplied credential.
+func HeaderAuthenticated(c echo.Context) bool {
+	validated, _ := c.Get(contextKeyHeaderAuthenticated).(bool)
+	return validated && GetUser(c) != nil
 }

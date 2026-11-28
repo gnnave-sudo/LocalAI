@@ -9,55 +9,13 @@ import (
 
 	"github.com/labstack/echo/v4"
 	"github.com/mudler/LocalAI/core/config"
-	httpUtils "github.com/mudler/LocalAI/core/http/middleware"
 	"github.com/mudler/LocalAI/core/services/galleryop"
 	"github.com/mudler/LocalAI/core/services/modeladmin"
-	"github.com/mudler/LocalAI/internal"
-	"github.com/mudler/LocalAI/pkg/model"
 )
 
-// GetEditModelPage renders the edit model page with current configuration
-func GetEditModelPage(cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig) echo.HandlerFunc {
-	svc := modeladmin.NewConfigService(cl, appConfig)
-	return func(c echo.Context) error {
-		modelName := c.Param("name")
-		if decoded, err := url.PathUnescape(modelName); err == nil {
-			modelName = decoded
-		}
-		view, err := svc.GetConfig(c.Request().Context(), modelName)
-		if err != nil {
-			return c.JSON(httpStatusForModelAdminError(err), ModelResponse{Success: false, Error: err.Error()})
-		}
-		// Render the edit page with the current configuration. Re-fetch the
-		// in-memory config from the loader for the template — the on-disk YAML
-		// view from svc doesn't carry the loader's parsed struct fields.
-		modelConfig, _ := cl.GetModelConfig(modelName)
-		templateData := struct {
-			Title                  string
-			ModelName              string
-			Config                 *config.ModelConfig
-			ConfigJSON             string
-			ConfigYAML             string
-			BaseURL                string
-			Version                string
-			DisableRuntimeSettings bool
-		}{
-			Title:                  "LocalAI - Edit Model " + modelName,
-			ModelName:              modelName,
-			Config:                 &modelConfig,
-			ConfigYAML:             view.YAML,
-			BaseURL:                httpUtils.BaseURL(c),
-			Version:                internal.PrintableVersion(),
-			DisableRuntimeSettings: appConfig.DisableRuntimeSettings,
-		}
-
-		return c.Render(http.StatusOK, "views/model-editor", templateData)
-	}
-}
-
 // EditModelEndpoint handles updating existing model configurations
-func EditModelEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, gs *galleryop.GalleryService, appConfig *config.ApplicationConfig) echo.HandlerFunc {
-	svc := modeladmin.NewConfigService(cl, appConfig)
+func EditModelEndpoint(cl *config.ModelConfigLoader, gs *galleryop.GalleryService, appConfig *config.ApplicationConfig, lifecycle ...modeladmin.ModelRevisionLifecycle) echo.HandlerFunc {
+	svc := modeladmin.NewConfigService(cl, appConfig, lifecycle...)
 	return func(c echo.Context) error {
 		modelName := c.Param("name")
 		if decoded, err := url.PathUnescape(modelName); err == nil {
@@ -67,7 +25,7 @@ func EditModelEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, gs *
 		if err != nil {
 			return c.JSON(http.StatusBadRequest, ModelResponse{Success: false, Error: "Failed to read request body: " + err.Error()})
 		}
-		result, err := svc.EditYAML(c.Request().Context(), modelName, body, ml)
+		result, err := svc.EditYAML(c.Request().Context(), modelName, body)
 		if err != nil {
 			return c.JSON(httpStatusForModelAdminError(err), ModelResponse{Success: false, Error: err.Error()})
 		}
@@ -77,9 +35,9 @@ func EditModelEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, gs *
 		// plus an install of the new one. No-op in standalone mode.
 		if gs != nil {
 			if result.Renamed {
-				gs.BroadcastModelsChanged(result.OldName, "delete")
+				gs.BroadcastModelsChangedRevision(result.OldName, "delete", modeladmin.DeletedModelConfigRevision(result.OldName))
 			}
-			gs.BroadcastModelsChanged(result.NewName, "install")
+			gs.BroadcastModelsChangedRevision(result.NewName, "install", result.ConfigRevision)
 		}
 
 		msg := fmt.Sprintf("Model '%s' updated successfully. Model has been reloaded with new configuration.", result.NewName)
@@ -87,10 +45,12 @@ func EditModelEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, gs *
 			msg = fmt.Sprintf("Model '%s' renamed to '%s' and updated successfully.", result.OldName, result.NewName)
 		}
 		return c.JSON(http.StatusOK, ModelResponse{
-			Success:  true,
-			Message:  msg,
-			Filename: result.Filename,
-			Config:   result.Config,
+			Success:        true,
+			Message:        msg,
+			Filename:       result.Filename,
+			Config:         result.Config,
+			ConfigRevision: result.ConfigRevision,
+			PendingCleanup: result.PendingCleanup,
 		})
 	}
 }
@@ -104,7 +64,8 @@ func httpStatusForModelAdminError(err error) int {
 		errors.Is(err, modeladmin.ErrEmptyBody),
 		errors.Is(err, modeladmin.ErrPathSeparator),
 		errors.Is(err, modeladmin.ErrBadAction),
-		errors.Is(err, modeladmin.ErrInvalidConfig):
+		errors.Is(err, modeladmin.ErrInvalidConfig),
+		errors.Is(err, modeladmin.ErrInvalidEstimate):
 		return http.StatusBadRequest
 	case errors.Is(err, modeladmin.ErrNotFound),
 		errors.Is(err, modeladmin.ErrConfigFileMissing):

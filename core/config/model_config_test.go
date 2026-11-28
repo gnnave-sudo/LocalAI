@@ -52,6 +52,73 @@ parameters:
 		Expect(valid).To(BeTrue())
 	})
 
+	It("parses upscale backend options and explicit usecase from YAML", func() {
+		raw := []byte(`
+name: realesrgan
+backend: stablediffusion-ggml
+known_usecases: [upscale]
+options:
+  - upscale_scale:4
+  - upscale_tile_size:128
+parameters:
+  model: realesrgan-x4plus.gguf
+`)
+		var cfg ModelConfig
+		Expect(yaml.Unmarshal(raw, &cfg)).To(Succeed())
+		Expect(cfg.Options).To(Equal([]string{"upscale_scale:4", "upscale_tile_size:128"}))
+		Expect(cfg.KnownUsecases).NotTo(BeNil())
+		Expect(*cfg.KnownUsecases & FLAG_UPSCALE).To(Equal(FLAG_UPSCALE))
+		Expect(cfg.KnownUsecaseStrings).To(ContainElement("FLAG_UPSCALE"))
+	})
+
+	It("round-trips context compression settings", func() {
+		raw := []byte(`
+name: compressed-chat
+backend: llama-cpp
+parameters:
+  model: chat.gguf
+compression:
+  enabled: true
+  trigger_at_ratio: 0.75
+  keep_tail_tokens: 8000
+  max_summary_tokens: 2048
+  compressor_model: fast-summarizer
+  on_post_compression_overflow: error
+`)
+		var cfg ModelConfig
+		Expect(yaml.Unmarshal(raw, &cfg)).To(Succeed())
+		Expect(cfg.Compression.Enabled).To(BeTrue())
+		Expect(cfg.Compression.TriggerAtRatio).To(Equal(0.75))
+		Expect(cfg.Compression.KeepTailTokens).To(Equal(8000))
+		Expect(cfg.Compression.MaxSummaryTokens).To(Equal(2048))
+		Expect(cfg.Compression.CompressorModel).To(Equal("fast-summarizer"))
+		Expect(cfg.Compression.OnPostCompressionOverflow).To(Equal("error"))
+	})
+
+	It("rejects invalid context compression policies", func() {
+		cfg := ModelConfig{Compression: CompressionConfig{Enabled: true, TriggerAtRatio: 1.1}}
+		valid, err := cfg.Validate()
+		Expect(valid).To(BeFalse())
+		Expect(err).To(MatchError(ContainSubstring("trigger_at_ratio")))
+
+		cfg.Compression.TriggerAtRatio = 0.75
+		cfg.Compression.OnPostCompressionOverflow = "truncate_anything"
+		valid, err = cfg.Validate()
+		Expect(valid).To(BeFalse())
+		Expect(err).To(MatchError(ContainSubstring("on_post_compression_overflow")))
+	})
+
+	It("rejects context compression for cloud proxy passthrough", func() {
+		cfg := ModelConfig{
+			Backend:     "cloud-proxy",
+			Proxy:       ProxyConfig{Mode: ProxyModePassthrough},
+			Compression: CompressionConfig{Enabled: true},
+		}
+		valid, err := cfg.Validate()
+		Expect(valid).To(BeFalse())
+		Expect(err).To(MatchError(ContainSubstring("cloud-proxy passthrough")))
+	})
+
 	It("derives a managed snapshot filename without replacing the logical model", func() {
 		const cacheKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 		cfg := ModelConfig{
@@ -151,6 +218,12 @@ parameters:
 			Expect(valid).To(BeTrue())
 			Expect(err).NotTo(HaveOccurred())
 
+			// Test environment variables configuration parsing from YAML
+			envYAML := "name: env-test-model\nbackend: test-backend\nenv:\n  TEST_ENV_VAR: test_value\n  ANOTHER_VAR: another_value\n"
+			var envConfig ModelConfig
+			Expect(yaml.Unmarshal([]byte(envYAML), &envConfig)).To(Succeed())
+			Expect(envConfig.Environment).To(HaveKeyWithValue("TEST_ENV_VAR", "test_value"))
+			Expect(envConfig.Environment).To(HaveKeyWithValue("ANOTHER_VAR", "another_value"))
 			tcAndChat := FLAG_TOKEN_CLASSIFY | FLAG_CHAT
 			tcCombined := ModelConfig{
 				Name:          "ner-and-chat",
@@ -736,6 +809,38 @@ var _ = Describe("PII config accessors", func() {
 		Expect(cfg.PIIDetectionDefaultAction()).To(Equal("mask"))
 		Expect(cfg.PIIDetectionEntityActions()).To(HaveKeyWithValue("PASSWORD", "block"))
 	})
+
+	It("unmarshals pii_detection.extend_to_next_word from YAML", func() {
+		var cfg ModelConfig
+		raw := []byte("name: pf\npii_detection:\n  extend_to_next_word: [ZIPCODE]\n")
+		Expect(yaml.Unmarshal(raw, &cfg)).To(Succeed())
+		Expect(cfg.PIIDetectionExtendToNextWord()).To(Equal([]string{"ZIPCODE"}))
+		got := cfg.PIIDetectionExtendToNextWord()
+		got[0] = "CITY"
+		Expect(cfg.PIIDetection.ExtendToNextWord[0]).To(Equal("ZIPCODE"), "accessor must return a fresh slice")
+	})
+
+	It("unmarshals pii_detection.extend_to_previous_word from YAML", func() {
+		var cfg ModelConfig
+		raw := []byte("name: pf\npii_detection:\n  extend_to_previous_word: [LASTNAME]\n")
+		Expect(yaml.Unmarshal(raw, &cfg)).To(Succeed())
+		Expect(cfg.PIIDetectionExtendToPreviousWord()).To(Equal([]string{"LASTNAME"}))
+		Expect(cfg.PIIDetectionExtendToNextWord()).To(BeNil(), "the two directions are independent")
+		got := cfg.PIIDetectionExtendToPreviousWord()
+		got[0] = "FIRSTNAME"
+		Expect(cfg.PIIDetection.ExtendToPreviousWord[0]).To(Equal("LASTNAME"), "accessor must return a fresh slice")
+	})
+
+	It("unmarshals pii_detection.protected_terms and protected_terms_files from YAML", func() {
+		var cfg ModelConfig
+		raw := []byte("name: pf\npii_detection:\n  protected_terms: [Hotel Seeblick]\n  protected_terms_files: [pf/terms.txt]\n")
+		Expect(yaml.Unmarshal(raw, &cfg)).To(Succeed())
+		terms, files := cfg.PIIDetectionProtectedTerms()
+		Expect(terms).To(Equal([]string{"Hotel Seeblick"}))
+		Expect(files).To(Equal([]string{"pf/terms.txt"}))
+		terms[0] = "changed"
+		Expect(cfg.PIIDetection.ProtectedTerms[0]).To(Equal("Hotel Seeblick"), "accessor must return a fresh slice")
+	})
 })
 
 var _ = Describe("GGUF importer chat-default guard (reservedNonChatModel)", func() {
@@ -899,5 +1004,65 @@ var _ = Describe("ModelConfig alias", func() {
 		valid, err := cfg.Validate()
 		Expect(valid).To(BeFalse())
 		Expect(err).To(MatchError(ContainSubstring("alias")))
+	})
+})
+
+var _ = Describe("decisions usecase", func() {
+	// A decision model never generates text, so a declared decisions list
+	// must stay authoritative and the heuristic must never guess the flag.
+	It("is authoritative when declared and never guessed", func() {
+		declared := GetUsecasesFromYAML([]string{"decisions"})
+		Expect(declared).NotTo(BeNil())
+		Expect(*declared).NotTo(Equal(FLAG_ANY))
+
+		cfg := ModelConfig{
+			Name:          "laya",
+			Backend:       "vllm-cpp",
+			KnownUsecases: declared,
+			TemplateConfig: TemplateConfig{
+				Chat:        "inherited from chatml",
+				ChatMessage: "inherited from chatml",
+				Completion:  "inherited from chatml",
+			},
+		}
+		Expect(cfg.HasUsecases(*declared)).To(BeTrue())
+		Expect(cfg.HasUsecases(FLAG_CHAT)).To(BeFalse())
+		Expect(cfg.HasUsecases(FLAG_COMPLETION)).To(BeFalse())
+		Expect(cfg.HasUsecases(FLAG_EMBEDDINGS)).To(BeFalse())
+
+		undeclared := ModelConfig{Name: "laya", Backend: "vllm-cpp"}
+		Expect(undeclared.HasUsecases(*declared)).To(BeFalse())
+	})
+
+	It("is a reserved usecase for the GGUF importer chat-default guard", func() {
+		declared := GetUsecasesFromYAML([]string{"decisions"})
+		Expect(reservedNonChatModel(&ModelConfig{Backend: "vllm-cpp", KnownUsecases: declared})).To(BeTrue())
+	})
+})
+
+var _ = Describe("realtime_audio and pipeline.any_to_any on llama-cpp", func() {
+	It("is not inferred from the llama-cpp backend alone", func() {
+		cfg := ModelConfig{Name: "plain-gguf", Backend: "llama-cpp"}
+		Expect(cfg.HasUsecases(FLAG_REALTIME_AUDIO)).To(BeFalse())
+	})
+
+	It("is set when known_usecases declares it", func() {
+		cfg := ModelConfig{Name: "lfm3-audio-2b", Backend: "llama-cpp"}
+		cfg.KnownUsecaseStrings = []string{"realtime_audio"}
+		cfg.syncKnownUsecasesFromString()
+		Expect(cfg.HasUsecases(FLAG_REALTIME_AUDIO)).To(BeTrue())
+	})
+
+	It("reads pipeline.any_to_any from YAML", func() {
+		var cfg ModelConfig
+		Expect(yaml.Unmarshal([]byte("name: lfm3-audio-2b\nbackend: llama-cpp\npipeline:\n  any_to_any: true\n"), &cfg)).To(Succeed())
+		Expect(cfg.Pipeline.AnyToAny).NotTo(BeNil())
+		Expect(*cfg.Pipeline.AnyToAny).To(BeTrue())
+	})
+
+	It("leaves pipeline.any_to_any unset when the key is absent", func() {
+		var cfg ModelConfig
+		Expect(yaml.Unmarshal([]byte("name: chained\npipeline:\n  llm: llama\n"), &cfg)).To(Succeed())
+		Expect(cfg.Pipeline.AnyToAny).To(BeNil())
 	})
 })

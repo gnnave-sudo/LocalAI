@@ -1,4 +1,5 @@
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
+import Icon from '../Icon'
 
 // EntityRail is the scannable half of SplitView: one line per entity, grouped
 // while browsing and flat while searching.
@@ -15,7 +16,7 @@ import { useRef } from 'react'
 // items:  [{ id, name, icon, meta, metaTone, stripe, groupId }]
 // groups: [{ id, label, icon }] - pass null, or grouped=false, for a flat list.
 //   metaTone: 'ok' | 'bad' | 'warn' | 'busy'
-//   stripe:   'run' | 'idle' | 'err' | 'off' - a left edge for surfaces read by
+//   stripe:   'run' | 'idle' | 'err' | 'off' - a status dot for surfaces read by
 //             condition before they are read by name. Omit where state is not
 //             the point.
 export default function EntityRail({
@@ -33,6 +34,25 @@ export default function EntityRail({
   busy = false,
 }) {
   const railRef = useRef(null)
+  const lastSelectedIdRef = useRef(null)
+
+  // Narrow layouts hide the rail while detail is selected. When Back (or the
+  // browser Back button) clears URL-owned selection, return keyboard focus to
+  // the row that opened the detail instead of dropping it on <body>.
+  useEffect(() => {
+    if (selectedId) {
+      lastSelectedIdRef.current = selectedId
+      return undefined
+    }
+    const id = lastSelectedIdRef.current
+    if (!id) return undefined
+    const frame = window.requestAnimationFrame(() => {
+      const item = railRef.current?.querySelector(`[data-entity="${CSS.escape(id)}"]`)
+      item?.scrollIntoView({ block: 'nearest' })
+      item?.focus({ preventScroll: true })
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [selectedId])
 
   // Up/Down moves the selection so the pane can be stepped through without
   // going back to the mouse.
@@ -68,7 +88,12 @@ export default function EntityRail({
   // Without this every entry is its own stop, so tabbing past a forty-entry
   // rail to reach the pane is forty keystrokes.
   const firstId = items[0]?.id
-  const tabbableId = items.some(i => i.id === selectedId) ? selectedId : firstId
+  const lastSelectedId = lastSelectedIdRef.current
+  const tabbableId = items.some(i => i.id === selectedId)
+    ? selectedId
+    : items.some(i => i.id === lastSelectedId)
+      ? lastSelectedId
+      : firstId
 
   const renderItem = (item) => (
     <RailItem
@@ -122,8 +147,8 @@ export default function EntityRail({
                   data-testid={`${testId}-group-${group.id}`}
                   onClick={() => onToggleGroup(group.id)}
                 >
-                  <i className={`fas fa-chevron-${open ? 'down' : 'right'} entity-rail__caret`} aria-hidden="true" />
-                  {group.icon && <i className={`fas ${group.icon} entity-rail__group-icon`} aria-hidden="true" />}
+                  <Icon name={`chevron-${open ? 'down' : 'right'}`} className="entity-rail__caret" />
+                  {group.icon && <Icon name={group.icon} className="entity-rail__group-icon" />}
                   <span className="entity-rail__group-label">{group.label}</span>
                   <span className="entity-rail__group-count">{inGroup.length}</span>
                 </button>
@@ -152,7 +177,7 @@ function RailItem({ item, selected, tabbable, onSelect, onKeyDown, testId }) {
       onKeyDown={onKeyDown}
     >
       {item.stripe && <span className={`entity-rail__stripe entity-rail__stripe--${item.stripe}`} />}
-      {item.icon && <i className={`fas ${item.icon} entity-rail__icon`} aria-hidden="true" />}
+      {item.icon && <Icon name={item.icon} className="entity-rail__icon" />}
       <span className="entity-rail__main">
         <span className="entity-rail__name">{item.name}</span>
         {item.meta && (

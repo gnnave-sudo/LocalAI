@@ -77,12 +77,19 @@ func Resolve(ctx context.Context, routerCfg *config.ModelConfig, classifier Clas
 		return nil, fmt.Errorf("router.Resolve: config has no router block")
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	if classifier == nil {
 		return resolveFallback(routerCfg, loader, Decision{}, LabelFallback, "classifier unavailable")
 	}
 
 	start := time.Now()
 	decision, err := classifier.Classify(ctx, probe)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		return resolveFallback(routerCfg, loader, Decision{Latency: time.Since(start)}, classifier.Name(), "classifier error: "+err.Error())
 	}
@@ -165,8 +172,10 @@ func (r *ResolveResult) ToDecisionRecord(id, correlationID, userID, source strin
 		LatencyMs:           r.Decision.Latency.Milliseconds(),
 		Cached:              r.Decision.Cached,
 		CacheSimilarity:     r.Decision.CacheSimilarity,
+		NearestSimilarity:   r.Decision.NearestSimilarity,
 		LabelScores:         r.Decision.LabelScores,
 		ActivationThreshold: r.Decision.ActivationThreshold,
+		Neighbors:           r.Decision.Neighbors,
 		Source:              source,
 		CreatedAt:           time.Now().UTC(),
 	}
